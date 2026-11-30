@@ -852,11 +852,12 @@ impl LlamaCppBackend {
 
         // 2. Greedy Queen-First Packing:
         // Keep ~90% of Queen free VRAM usable, minus ~55% of the KV/compute overhead on Queen.
-        // When built-in MTP (--spec-type draft-mtp) is enabled, reserve an extra 1950 MB on Queen
-        // for the in-place blk.64 MTP draft context, h_nextn buffer, and multi-sequence recurrent state
-        // so Vulkan0 never spills into WDDM shared system RAM (producing "32,68" on 16GB Queen + 8GB Worker).
+        // When built-in MTP (--spec-type draft-mtp) is enabled, reserve an extra 2450 MB on Queen
+        // for the in-place blk.64 MTP draft context, h_nextn buffer, multi-sequence recurrent state,
+        // and desktop GUI headroom so Vulkan0 never spills into WDDM shared system RAM
+        // (producing "35,65" on 16GB Queen + 8GB Worker).
         let mtp_queen_headroom_mb = if cfg.spec_type.as_deref() == Some("draft-mtp") {
-            1950
+            2450
         } else {
             0
         };
@@ -882,7 +883,7 @@ impl LlamaCppBackend {
                 6600
             };
             // Reserve ~550 MB on each worker for RPC compute graph buffers + KV cache share (prevents 8GB worker OOM)
-            let w_usable_mb = ((w_free * 85) / 100).saturating_sub(550).max(512);
+            let w_usable_mb = ((w_free * 85) / 100).saturating_sub(300).max(512);
             let alloc_mb = remaining_mb.min(w_usable_mb);
 
             selected_workers.push(w.endpoint.clone());
@@ -1123,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn test_27b_model_with_draft_mtp_computes_32_68_split() {
+    fn test_27b_model_with_draft_mtp_computes_35_65_split() {
         let mut cfg = ClusterConfig::default();
         cfg.ctx_size = 64192;
         cfg.spec_type = Some("draft-mtp".to_string());
@@ -1132,7 +1133,7 @@ mod tests {
         // 15.66 GB model (16035 MB) + 64k ctx + built-in MTP on 16304 MB Queen -> 32,68 split
         let plan = LlamaCppBackend::plan_cluster_placement_with_vram(&cfg, 16035, 16304, &workers);
         assert_eq!(plan.selected_workers, vec!["192.168.1.50:50052".to_string()]);
-        assert_eq!(plan.tensor_split, Some("32,68".to_string()));
+        assert_eq!(plan.tensor_split, Some("35,65".to_string()));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 ## What it does
 - **Heterogeneous layer-splitting via `llama.cpp` RPC:** Pool GPUs across different vendors and machines (e.g., AMD Vulkan desktop + NVIDIA CUDA laptop) over LAN.
-- **Automatic VRAM placement:** Probes local and remote free VRAM, keeps small models 100% local, and computes `--tensor-split` automatically (including `1,950 MB` extra Coordinator headroom when `--spec-type draft-mtp` is enabled).
+- **Automatic VRAM placement:** Probes local and remote free VRAM, keeps small models 100% local, and computes `--tensor-split` automatically (including `2,450 MB` extra Coordinator headroom when `--spec-type draft-mtp` is enabled).
 - **Zero-config runtime & LAN discovery:** Auto-downloads pinned `llama.cpp` `b12503` binaries into `./runtime` if missing, discovers workers via mDNS + `/24` LAN sweep, ranks links by live TCP RTT (preferring Gigabit Ethernet over Wi-Fi), and hot-recruits workers as they join.
 - **RPC prefill fix:** Automatically injects `--ctx-checkpoints 0` when speculative decoding (`spec_type`) is active so hybrid recurrent models do not stall during RPC prompt evaluation.
 - **OpenAI-compatible API + Web Dashboard:** Serves `/v1/models`, `/v1/chat/completions` (with automatic model switching), `/api/*`, a React control panel on port `3000`, and a one-liner Windows worker join endpoint (`GET /join`).
@@ -74,6 +74,10 @@ Set these fields in `ilima.json`:
 "extra_server_args": ["-fa", "on"]
 ```
 *(Leave `"spec_type": null` for standard models without a built-in MTP head.)*
+
+**Tip — Tuning `tensor_split` & Avoiding Windows WDDM VRAM Spill:**
+By default (`"tensor_split": null`), Ilima computes an automatic split (`"<worker_1>,...,<coordinator>"`, such as `"34,66"` or `"35,65"` on a 16 GB Coordinator + 8 GB Worker with `draft-mtp`). However, if background desktop applications (browsers, IDEs, multi-monitor DWM) are consuming extra VRAM on the Coordinator, pushing the Coordinator GPU past 100% Dedicated VRAM causes Windows WDDM to spill buffers into Shared GPU Memory (system RAM over PCIe), which can drop generation speed from `40+ tok/s` down to `8–22 tok/s`.
+- If you see high **Shared GPU Memory** usage in Task Manager or lower-than-expected `tok/s`, try manually shifting 3–6% more weights onto the Worker in `ilima.json` (for example, testing `"tensor_split": "35,65"` or `"38,62"` instead of `"32,68"`) to find the sweet spot where **0 MB** spills into shared system RAM on either node.
 
 ### 3. Start the Coordinator
 ```powershell
