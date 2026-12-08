@@ -6,4 +6,3 @@ license = "MIT"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-libp2p = { version = "0.53", features = ["serde"] }

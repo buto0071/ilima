@@ -9,7 +9,7 @@ readme = "../README.md"
 
 [dependencies]
 tokio = { version = "1.36", features = ["full"] }
-libp2p = { version = "0.53", features = ["tcp", "dns", "quic", "noise", "yamux", "mdns", "gossipsub", "macros", "tokio", "websocket"] }
+libp2p = { version = "0.57", features = ["tcp", "dns", "noise", "yamux", "mdns", "gossipsub", "macros", "tokio", "websocket", "ed25519"] }
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
 tracing = "0.1"
