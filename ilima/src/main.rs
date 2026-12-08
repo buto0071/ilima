@@ -255,7 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .multiplex(yamux::Config::default())
         .boxed();
     
-    let ws_transport = libp2p::websocket::WsConfig::new(tcp::tokio::Transport::new(tcp::Config::default().nodelay(true)))
+    let ws_transport = libp2p::websocket::Config::new(tcp::tokio::Transport::new(tcp::Config::default().nodelay(true)))
         .upgrade(upgrade::Version::V1)
         .authenticate(noise::Config::new(&id_keys).unwrap())
         .multiplex(yamux::Config::default())

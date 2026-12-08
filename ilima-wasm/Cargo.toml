@@ -9,5 +9,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen = "0.2"
-libp2p = { version = "0.53", features = ["wasm-bindgen", "websocket-websys", "gossipsub", "noise", "yamux", "macros"] }
+libp2p = { version = "0.57", features = ["websocket-websys", "gossipsub", "noise", "yamux", "macros"] }
 ilima-core = { path = "../ilima-core" }
