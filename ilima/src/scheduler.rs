@@ -18,6 +18,20 @@ pub struct NodeCapabilities {
     pub rpc_port: u16,
     /// Monotonically increasing sequence number so Gossipsub never drops periodic heartbeats as duplicates.
     pub heartbeat_seq: u64,
+    /// Hostname reported by the node for dashboard identification.
+    pub hostname: String,
+    /// Node role ("Coordinator" or "Worker").
+    pub role: String,
+    /// Live CPU usage percentage (0.0..=100.0).
+    pub cpu_usage_pct: f32,
+    /// Live used system RAM in MB.
+    pub used_ram_mb: u64,
+    /// Live dedicated GPU VRAM used in MB.
+    pub used_vram_mb: u64,
+    /// Live shared/spill GPU memory in MB (Windows WDDM spill indicator).
+    pub shared_vram_mb: u64,
+    /// Optional GPU compute utilization percentage (0.0..=100.0).
+    pub gpu_util_pct: Option<f32>,
 }
 
 impl Default for NodeCapabilities {
@@ -33,6 +47,13 @@ impl Default for NodeCapabilities {
             lan_ips: Vec::new(),
             rpc_port: 50052,
             heartbeat_seq: 0,
+            hostname: String::new(),
+            role: "Worker".to_string(),
+            cpu_usage_pct: 0.0,
+            used_ram_mb: 0,
+            used_vram_mb: 0,
+            shared_vram_mb: 0,
+            gpu_util_pct: None,
         }
     }
 }

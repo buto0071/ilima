@@ -9,6 +9,7 @@ use tower_http::cors::CorsLayer;
 use crate::scheduler::Scheduler;
 use crate::backend::llama_cpp::LlamaCppBackend;
 use crate::cluster_config::ClusterConfig;
+use crate::telemetry::{self, TelemetryStore, TokenMetricRecord};
 
 
 #[derive(Clone)]
@@ -18,6 +19,7 @@ pub struct AppState {
     pub current_config: Arc<Mutex<Option<ServerConfig>>>,
     pub model_status: Arc<Mutex<ModelStatus>>,
     pub cluster: Arc<Mutex<ClusterConfig>>,
+    pub telemetry: Arc<TelemetryStore>,
     /// Only one question is sent to llama-server at a time; others wait here (a simple queue).
     pub inference_queue: Arc<tokio::sync::Mutex<()>>,
     /// Serializes model loading so concurrent triggers (startup, watcher, API, OpenAI auto-switch) never race.
@@ -39,6 +41,7 @@ pub struct ServerConfig {
     pub workers: Vec<String>,
     pub worker_details: Vec<crate::scheduler::DiscoveredWorker>,
     pub tensor_split: Option<String>,
+    pub spec_type: Option<String>,
 }
 
 /// Stop any running llama-server, autonomously discover & rank N-node workers,
@@ -107,11 +110,13 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
         }
     }
 
+    let resolved_spec = LlamaCppBackend::resolve_speculative_for_model(&cfg, &model_path).spec_type;
     *state.current_config.lock().unwrap() = Some(ServerConfig {
         model_path: model_path.clone(),
         workers: workers.clone(),
         worker_details,
         tensor_split: cfg.tensor_split.clone(),
+        spec_type: resolved_spec,
     });
 
     println!(
@@ -148,6 +153,7 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
 pub async fn start_server(
     scheduler: Arc<Mutex<Scheduler>>,
     cluster: ClusterConfig,
+    telemetry: Arc<TelemetryStore>,
 ) {
     let state = AppState {
         scheduler,
@@ -155,6 +161,7 @@ pub async fn start_server(
         current_config: Arc::new(Mutex::new(None)),
         model_status: Arc::new(Mutex::new(ModelStatus::Offline)),
         cluster: Arc::new(Mutex::new(cluster.clone())),
+        telemetry,
         inference_queue: Arc::new(tokio::sync::Mutex::new(())),
         load_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
@@ -281,6 +288,9 @@ pub async fn start_server(
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/api/cluster", get(get_cluster))
         .route("/api/cluster/reload", post(reload_cluster_handler))
+        .route("/api/telemetry", get(get_telemetry))
+        .route("/api/telemetry/clear", post(clear_telemetry))
+        .route("/api/slots", get(proxy_slots))
         .route("/download/{filename}", get(download_agent_binary))
         .route("/join", get(join_worker_script))
         .nest_service("/runtime", tower_http::services::ServeDir::new(cluster.llama_bin_dir.clone()))
@@ -340,11 +350,38 @@ async fn reload_cluster_handler(State(state): State<AppState>) -> Json<Value> {
     }
 }
 
+async fn get_telemetry(State(state): State<AppState>) -> Json<Value> {
+    Json(state.telemetry.snapshot())
+}
+
+async fn clear_telemetry(State(state): State<AppState>) -> Json<Value> {
+    state.telemetry.clear_requests();
+    Json(json!({ "status": "cleared" }))
+}
+
+async fn proxy_slots(State(state): State<AppState>) -> Json<Value> {
+    let port = state.cluster.lock().unwrap().server_port;
+    let url = format!("http://127.0.0.1:{}/slots", port);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_default();
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+            Json(val)
+        }
+        _ => Json(json!([])),
+    }
+}
+
 async fn get_status(State(state): State<AppState>) -> Json<Value> {
     let peers = state.scheduler.lock().unwrap().peers.len();
     let current_config = state.current_config.lock().unwrap().clone();
+    let server_port = state.cluster.lock().unwrap().server_port;
     let active_model = current_config.as_ref().map(|c| c.model_path.clone());
     let active_workers = current_config.as_ref().map(|c| c.workers.clone()).unwrap_or_default();
+    let active_spec_type = current_config.as_ref().and_then(|c| c.spec_type.clone());
     let active_tensor_split = current_config.and_then(|c| c.tensor_split);
     let model_status = state.model_status.lock().unwrap().clone();
     
@@ -362,9 +399,11 @@ async fn get_status(State(state): State<AppState>) -> Json<Value> {
         "role": "Coordinator",
         "peers": peers,
         "status": "active",
+        "server_port": server_port,
         "active_model": active_model_name,
         "active_workers": active_workers,
         "active_tensor_split": active_tensor_split,
+        "active_spec_type": active_spec_type,
         "model_status": model_status
     }))
 }
@@ -532,6 +571,36 @@ async fn run_inference(
     match LlamaCppBackend::generate_completion(&payload.prompt, port, max_tokens).await {
         Ok((text, tps)) => {
             let seconds = started.elapsed().as_secs_f64();
+            let (model_name, drafter, tensor_split) = {
+                let current = state.current_config.lock().unwrap();
+                match current.as_ref() {
+                    Some(c) => (
+                        std::path::Path::new(&c.model_path)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                        c.spec_type.clone(),
+                        c.tensor_split.clone(),
+                    ),
+                    None => ("unknown".to_string(), None, None),
+                }
+            };
+            if tps.is_some() {
+                state.telemetry.record_token_metric(TokenMetricRecord {
+                    ts_ms: telemetry::now_ms(),
+                    model: model_name,
+                    drafter,
+                    tensor_split,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    prompt_tok_s: None,
+                    decode_tok_s: tps,
+                    draft_acceptance_pct: None,
+                    elapsed_secs: seconds,
+                    streamed: false,
+                });
+            }
             println!("Generated {} chars in {:.1}s ({:?} tok/s)", text.len(), seconds, tps);
             Json(json!({
                 "content": text,
@@ -626,6 +695,7 @@ async fn openai_chat_completions(
         let _wait_load = state.load_lock.lock().await;
     }
 
+    let started = std::time::Instant::now();
     let port = state.cluster.lock().unwrap().server_port;
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", port);
     let client = reqwest::Client::new();
@@ -640,11 +710,46 @@ async fn openai_chat_completions(
         }
     };
 
+    let (model_name, drafter, tensor_split) = {
+        let current = state.current_config.lock().unwrap();
+        match current.as_ref() {
+            Some(c) => (
+                std::path::Path::new(&c.model_path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+                c.spec_type.clone(),
+                c.tensor_split.clone(),
+            ),
+            None => (
+                payload
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                None,
+                None,
+            ),
+        }
+    };
+
     if is_stream {
         use futures::StreamExt;
-        // Move `turn` into the stream closure so `inference_queue` stays locked until SSE completes
+        let mut tap = telemetry::SseMetricsTap::new(
+            state.telemetry.clone(),
+            model_name,
+            drafter,
+            tensor_split,
+            started,
+        );
+        // Move `turn` and `tap` into the stream closure so `inference_queue` stays locked until SSE completes
+        // and final timings/usage are recorded on stream drop.
         let stream = upstream.bytes_stream().map(move |chunk| {
             let _keep_alive = &turn;
+            if let Ok(ref bytes) = chunk {
+                tap.feed(bytes);
+            }
             chunk
         });
         axum::response::Response::builder()
@@ -657,6 +762,23 @@ async fn openai_chat_completions(
         let status = axum::http::StatusCode::from_u16(upstream.status().as_u16())
             .unwrap_or(axum::http::StatusCode::OK);
         let body: Value = upstream.json().await.unwrap_or_else(|_| json!({}));
+        let parsed = telemetry::parse_timings_from_json(&body);
+        if parsed.has_data() {
+            let elapsed_secs = started.elapsed().as_secs_f64();
+            state.telemetry.record_token_metric(TokenMetricRecord {
+                ts_ms: telemetry::now_ms(),
+                model: model_name,
+                drafter,
+                tensor_split,
+                prompt_tokens: parsed.prompt_tokens,
+                completion_tokens: parsed.completion_tokens,
+                prompt_tok_s: parsed.prompt_tok_s,
+                decode_tok_s: parsed.decode_tok_s,
+                draft_acceptance_pct: parsed.draft_acceptance_pct,
+                elapsed_secs,
+                streamed: false,
+            });
+        }
         drop(turn);
         (status, Json(body)).into_response()
     }

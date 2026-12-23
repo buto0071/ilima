@@ -5,6 +5,7 @@ mod cluster_config;
 mod runtime_manager;
 mod message;
 mod backend;
+mod telemetry;
 
 use clap::{Parser, Subcommand};
 use libp2p::{
@@ -113,39 +114,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hb_config = cluster_config.clone();
     let hb_tx = tx.clone();
+    let role_str = if is_worker { "Worker" } else { "Coordinator" }.to_string();
+    let hostname = sysinfo::System::host_name().unwrap_or_else(|_| {
+        if is_worker {
+            "worker".to_string()
+        } else {
+            "coordinator".to_string()
+        }
+    });
+    let local_node_id = if is_worker {
+        format!("worker-{}", hostname)
+    } else {
+        "coordinator".to_string()
+    };
+    let telemetry_store = Arc::new(telemetry::TelemetryStore::new(std::path::PathBuf::from(
+        ".ilima/telemetry.jsonl",
+    )));
+    let sampler_store = if is_worker {
+        None
+    } else {
+        Some(telemetry_store.clone())
+    };
+    let (probe_total_vram_mb, probe_avail_vram_mb, probe_gpu_name) =
+        backend::llama_cpp::LlamaCppBackend::probe_local_vram_mb(&hb_config);
+    let local_sample = telemetry::spawn_local_hardware_sampler(
+        local_node_id.clone(),
+        role_str.clone(),
+        probe_total_vram_mb,
+        probe_gpu_name.clone(),
+        sampler_store,
+    );
     tokio::spawn(async move {
-        let (total_vram_mb, available_vram_mb, gpu_name) =
-            backend::llama_cpp::LlamaCppBackend::probe_local_vram_mb(&hb_config);
         let mut seq: u64 = 0;
         loop {
             seq = seq.wrapping_add(1);
             let lan_ips = runtime_manager::detect_local_ipv4s();
+            let snap = local_sample.lock().unwrap().clone();
+            let total_vram = snap.total_vram_mb.max(probe_total_vram_mb);
+            let available_vram = if snap.used_vram_mb > 0 && total_vram >= snap.used_vram_mb {
+                total_vram - snap.used_vram_mb
+            } else {
+                probe_avail_vram_mb
+            };
             let caps = scheduler::NodeCapabilities {
-                total_ram_mb: 16384,
-                available_ram_mb: 8192,
-                total_vram_mb,
-                available_vram_mb,
-                cpu_cores: num_cpus::get(),
-                has_gpu: total_vram_mb > 0,
-                gpu_name: gpu_name.clone(),
+                total_ram_mb: snap.total_ram_mb,
+                available_ram_mb: snap.total_ram_mb.saturating_sub(snap.used_ram_mb),
+                total_vram_mb: total_vram,
+                available_vram_mb: available_vram,
+                cpu_cores: snap.cpu_cores,
+                has_gpu: total_vram > 0,
+                gpu_name: snap.gpu_name.or_else(|| probe_gpu_name.clone()),
                 lan_ips,
                 rpc_port: hb_config.rpc_port,
                 heartbeat_seq: seq,
+                hostname: snap.hostname,
+                role: snap.role,
+                cpu_usage_pct: snap.cpu_usage_pct,
+                used_ram_mb: snap.used_ram_mb,
+                used_vram_mb: snap.used_vram_mb,
+                shared_vram_mb: snap.shared_vram_mb,
+                gpu_util_pct: snap.gpu_util_pct,
             };
             let msg = message::Message::NodeHeartbeat {
                 rpc_port: hb_config.rpc_port,
                 capabilities: caps,
             };
             let _ = hb_tx.send(msg).await;
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 
     let shutdown_cfg = cluster_config.clone();
 
     if !is_worker {
+        let api_telemetry = telemetry_store.clone();
         tokio::spawn(async move {
-            http_api::start_server(api_scheduler, cluster_config).await;
+            http_api::start_server(api_scheduler, cluster_config, api_telemetry).await;
         });
     }
 
@@ -273,13 +317,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         capabilities.rpc_port = rpc_port;
                                     }
                                     info!(
-                                        "Peer {} heartbeat (seq={}): GPU={:?}, free VRAM={} MB, IPs={:?}",
+                                        "Peer {} heartbeat (seq={}): GPU={:?}, free VRAM={} MB, CPU={:.1}%, IPs={:?}",
                                         origin_peer,
                                         capabilities.heartbeat_seq,
                                         capabilities.gpu_name,
                                         capabilities.available_vram_mb,
+                                        capabilities.cpu_usage_pct,
                                         capabilities.lan_ips
                                     );
+                                    if !is_worker && origin_peer != peer_id {
+                                        let host_label = if capabilities.hostname.is_empty() {
+                                            origin_peer.to_string().chars().take(12).collect()
+                                        } else {
+                                            capabilities.hostname.clone()
+                                        };
+                                        telemetry_store.record_node_sample(telemetry::NodeSample {
+                                            ts_ms: telemetry::now_ms(),
+                                            node_id: origin_peer.to_string(),
+                                            hostname: host_label,
+                                            role: if capabilities.role.is_empty() {
+                                                "Worker".to_string()
+                                            } else {
+                                                capabilities.role.clone()
+                                            },
+                                            gpu_name: capabilities.gpu_name.clone(),
+                                            cpu_usage_pct: capabilities.cpu_usage_pct,
+                                            cpu_cores: capabilities.cpu_cores,
+                                            used_ram_mb: capabilities.used_ram_mb,
+                                            total_ram_mb: capabilities.total_ram_mb,
+                                            used_vram_mb: capabilities.used_vram_mb,
+                                            total_vram_mb: capabilities.total_vram_mb,
+                                            shared_vram_mb: capabilities.shared_vram_mb,
+                                            gpu_util_pct: capabilities.gpu_util_pct,
+                                        });
+                                    }
                                     scheduler.lock().unwrap().update_peer_capabilities(&origin_peer, capabilities);
                                 }
                             }
