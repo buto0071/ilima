@@ -8,7 +8,7 @@
 - **Per-model speculative decoding & overrides:** Auto-detects companion `dflash-*.gguf` drafters (`draft-dflash2` / `draft-dflash`), embedded `.nextn.` MTP layers (`draft-mtp`), or plain decoding when switching models — plus optional `model_overrides` in `ilima.json` and recursive `models_dirs` scanning (supporting both folders and direct `.gguf` paths).
 - **Zero-config runtime & LAN discovery:** Auto-downloads pinned `llama.cpp` `b13578` binaries into `./runtime` if missing, discovers workers via mDNS + `/24` LAN sweep, ranks links by live TCP RTT (preferring Gigabit Ethernet over Wi-Fi), and hot-recruits workers as they join.
 - **RPC prefill fix:** Automatically injects `--ctx-checkpoints 0` when speculative decoding (`spec_type`) is active so hybrid recurrent models do not stall during RPC prompt evaluation.
-- **OpenAI-compatible API + Web Dashboard:** Serves `/v1/models`, `/v1/chat/completions` (with automatic model switching), `/api/*`, a React control panel on port `3000`, and a hardened one-liner Windows worker join endpoint (`GET /join`).
+- **OpenAI-compatible API + Observability Dashboard:** Serves `/v1/models`, `/v1/chat/completions` (with automatic model switching and JSONL token/speed telemetry), `/api/telemetry`, `/api/slots` proxy, a LAN-safe telemetry dashboard on port `3000`, and a hardened one-liner Windows worker join endpoint (`GET /join`). Chat directly in `llama-server`'s native UI (`:8081`) or via OpenCode.
 
 ## Architecture
 ```
@@ -117,7 +117,6 @@ Copy `ilima.worker.example.json` to `ilima.json` on the worker, ensure `llama.cp
 - `llama.cpp` RPC splits **layers over the network** (this is not unified memory); link bandwidth and latency directly impact speed — use wired Gigabit Ethernet, not Wi-Fi.
 - Multi-slot `--parallel 2` together with `draft-mtp` is currently held back pending upstream `llama.cpp` state-isolation fixes (keep `"parallel_slots": 1` when using `draft-mtp`).
 - Developed and tested primarily on Windows (AMD Vulkan Coordinator + NVIDIA CUDA/Vulkan Worker). Linux and macOS support in `runtime_manager.rs` is lightly tested.
-- Dashboard frontend currently targets `http://localhost:3000` (API) and `http://localhost:8081/slots` (live token telemetry) when viewed from the Coordinator host.
 
 ## License
 MIT
