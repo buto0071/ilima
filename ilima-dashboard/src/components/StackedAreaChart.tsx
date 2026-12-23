@@ -128,19 +128,19 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
       : 0;
 
   return (
-    <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+    <div className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl p-4 flex flex-col gap-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{title}</h3>
           {subtitle && (
-            <p className="text-xs text-slate-400 mt-0.5">{subtitle}</p>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">{subtitle}</p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-3">
           {series.map((s) => (
             <span
               key={s.key}
-              className="flex items-center gap-1.5 text-xs text-slate-300"
+              className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]"
             >
               <span
                 className="w-2.5 h-2.5 rounded-sm inline-block border"
@@ -153,8 +153,11 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
             </span>
           ))}
           {capacityLine && (
-            <span className="flex items-center gap-1.5 text-xs text-slate-400">
-              <span className="w-3 border-t border-dashed border-slate-400 inline-block" />
+            <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+              <span
+                className="w-3 border-t border-dashed inline-block"
+                style={{ borderColor: 'var(--chart-capacity)' }}
+              />
               {capacityLine.label} ({capacityLine.value.toFixed(1)}
               {unit})
             </span>
@@ -164,7 +167,7 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
 
       {!hasData || count === 0 ? (
         <div
-          className="flex items-center justify-center rounded-lg border border-dashed border-slate-800 text-xs text-slate-500"
+          className="flex items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]"
           style={{ height }}
         >
           {emptyMessage}
@@ -188,7 +191,7 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                     y1={y}
                     x2={width - padRight}
                     y2={y}
-                    stroke="#1e293b"
+                    stroke="var(--chart-grid)"
                     strokeDasharray={t === 0 ? undefined : '3 3'}
                     strokeWidth={1}
                   />
@@ -196,7 +199,8 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                     x={padLeft - 8}
                     y={y + 3.5}
                     textAnchor="end"
-                    className="fill-slate-500 text-[10px]"
+                    fill="var(--chart-axis)"
+                    className="text-[10px] font-mono"
                   >
                     {val.toFixed(maxY >= 10 ? 0 : 1)}
                     {t === 1 ? unit : ''}
@@ -234,7 +238,7 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                 y1={yAt(capacityLine.value)}
                 x2={width - padRight}
                 y2={yAt(capacityLine.value)}
-                stroke="#94a3b8"
+                stroke="var(--chart-capacity)"
                 strokeDasharray="6 4"
                 strokeWidth={1.25}
               />
@@ -247,7 +251,7 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                 y1={padTop}
                 x2={xAt(hoverIdx)}
                 y2={padTop + innerH}
-                stroke="#cbd5e1"
+                stroke="var(--chart-crosshair)"
                 strokeWidth={1}
                 strokeDasharray="3 3"
               />
@@ -258,7 +262,8 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
               x={padLeft}
               y={height - 6}
               textAnchor="start"
-              className="fill-slate-500 text-[10px]"
+              fill="var(--chart-axis)"
+              className="text-[10px] font-mono"
             >
               {labels[0]}
             </text>
@@ -267,7 +272,8 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                 x={padLeft + innerW / 2}
                 y={height - 6}
                 textAnchor="middle"
-                className="fill-slate-500 text-[10px]"
+                fill="var(--chart-axis)"
+                className="text-[10px] font-mono"
               >
                 {labels[Math.floor(count / 2)]}
               </text>
@@ -277,7 +283,8 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                 x={width - padRight}
                 y={height - 6}
                 textAnchor="end"
-                className="fill-slate-500 text-[10px]"
+                fill="var(--chart-axis)"
+                className="text-[10px] font-mono"
               >
                 {labels[count - 1]}
               </text>
@@ -286,8 +293,11 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
 
           {hoverIdx !== null && (
             <div
-              className="pointer-events-none absolute top-2 z-10 rounded-lg border border-slate-700 bg-slate-950/95 px-2.5 py-1.5 text-xs shadow-lg"
+              className="pointer-events-none absolute top-2 z-10 rounded-lg border px-2.5 py-1.5 text-xs shadow-lg"
               style={{
+                backgroundColor: 'var(--chart-tooltip-bg)',
+                borderColor: 'var(--chart-tooltip-border)',
+                color: 'var(--chart-tooltip-text)',
                 left:
                   hoverIdx > count / 2
                     ? undefined
@@ -298,7 +308,7 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                     : undefined,
               }}
             >
-              <div className="text-[10px] font-medium text-slate-400 mb-1">
+              <div className="text-[10px] font-medium text-[var(--text-muted)] mb-1">
                 {labels[hoverIdx]}
               </div>
               {series.map((s) => {
@@ -309,24 +319,24 @@ export const StackedAreaChart: React.FC<StackedAreaChartProps> = ({
                     key={s.key}
                     className="flex items-center justify-between gap-3 whitespace-nowrap"
                   >
-                    <span className="flex items-center gap-1.5 text-slate-300">
+                    <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                       <span
                         className="w-2 h-2 rounded-sm"
                         style={{ backgroundColor: s.color }}
                       />
                       {s.label}
                     </span>
-                    <span className="font-mono text-slate-100">
+                    <span className="font-mono tabular-nums text-[var(--text-primary)]">
                       {v.toFixed(1)}
                       {unit}{' '}
-                      <span className="text-slate-500">
+                      <span className="text-[var(--text-muted)]">
                         ({share.toFixed(0)}%)
                       </span>
                     </span>
                   </div>
                 );
               })}
-              <div className="border-t border-slate-800 mt-1 pt-1 flex items-center justify-between gap-3 font-mono text-slate-200">
+              <div className="border-t border-[var(--border-subtle)] mt-1 pt-1 flex items-center justify-between gap-3 font-mono tabular-nums text-[var(--text-primary)]">
                 <span>Total</span>
                 <span>
                   {hoverTotal.toFixed(1)}

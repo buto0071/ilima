@@ -103,19 +103,19 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
   };
 
   return (
-    <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+    <div className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl p-4 flex flex-col gap-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{title}</h3>
           {subtitle && (
-            <p className="text-xs text-slate-400 mt-0.5">{subtitle}</p>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">{subtitle}</p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-3">
           {series.map((s) => (
             <span
               key={s.key}
-              className="flex items-center gap-1.5 text-xs text-slate-300"
+              className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]"
             >
               <span
                 className="w-2.5 h-2.5 rounded-full inline-block"
@@ -129,7 +129,7 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
 
       {!hasData || count === 0 ? (
         <div
-          className="flex items-center justify-center rounded-lg border border-dashed border-slate-800 text-xs text-slate-500"
+          className="flex items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]"
           style={{ height }}
         >
           {emptyMessage}
@@ -153,7 +153,7 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     y1={y}
                     x2={width - padRight}
                     y2={y}
-                    stroke="#1e293b"
+                    stroke="var(--chart-grid)"
                     strokeDasharray={t === 0 ? undefined : '3 3'}
                     strokeWidth={1}
                   />
@@ -161,7 +161,8 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     x={padLeft - 8}
                     y={y + 3.5}
                     textAnchor="end"
-                    className="fill-slate-500 text-[10px]"
+                    fill="var(--chart-axis)"
+                    className="text-[10px] font-mono"
                   >
                     {formatVal(val)}
                     {t === 1 ? unit : ''}
@@ -210,7 +211,7 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                 y1={padTop}
                 x2={xAt(hoverIdx)}
                 y2={padTop + innerH}
-                stroke="#475569"
+                stroke="var(--chart-crosshair)"
                 strokeWidth={1}
                 strokeDasharray="3 3"
               />
@@ -223,7 +224,8 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                   x={padLeft}
                   y={height - 6}
                   textAnchor="start"
-                  className="fill-slate-500 text-[10px]"
+                  fill="var(--chart-axis)"
+                  className="text-[10px] font-mono"
                 >
                   {labels[0]}
                 </text>
@@ -232,7 +234,8 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     x={padLeft + innerW / 2}
                     y={height - 6}
                     textAnchor="middle"
-                    className="fill-slate-500 text-[10px]"
+                    fill="var(--chart-axis)"
+                    className="text-[10px] font-mono"
                   >
                     {labels[Math.floor(count / 2)]}
                   </text>
@@ -242,7 +245,8 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     x={width - padRight}
                     y={height - 6}
                     textAnchor="end"
-                    className="fill-slate-500 text-[10px]"
+                    fill="var(--chart-axis)"
+                    className="text-[10px] font-mono"
                   >
                     {labels[count - 1]}
                   </text>
@@ -253,8 +257,11 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
 
           {hoverIdx !== null && (
             <div
-              className="pointer-events-none absolute top-2 z-10 rounded-lg border border-slate-700 bg-slate-950/95 px-2.5 py-1.5 text-xs shadow-lg"
+              className="pointer-events-none absolute top-2 z-10 rounded-lg border px-2.5 py-1.5 text-xs shadow-lg"
               style={{
+                backgroundColor: 'var(--chart-tooltip-bg)',
+                borderColor: 'var(--chart-tooltip-border)',
+                color: 'var(--chart-tooltip-text)',
                 left:
                   hoverIdx > count / 2
                     ? undefined
@@ -265,7 +272,7 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     : undefined,
               }}
             >
-              <div className="text-[10px] font-medium text-slate-400 mb-1">
+              <div className="text-[10px] font-medium text-[var(--text-muted)] mb-1">
                 {labels[hoverIdx]}
               </div>
               {series.map((s) => {
@@ -276,14 +283,14 @@ export const TimeSeriesChart: React.FC<TimeSeriesChartProps> = ({
                     key={s.key}
                     className="flex items-center justify-between gap-3 whitespace-nowrap"
                   >
-                    <span className="flex items-center gap-1.5 text-slate-300">
+                    <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                       <span
                         className="w-2 h-2 rounded-full"
                         style={{ backgroundColor: s.color }}
                       />
                       {s.label}
                     </span>
-                    <span className="font-mono text-slate-100">
+                    <span className="font-mono tabular-nums text-[var(--text-primary)]">
                       {v.toFixed(v >= 100 ? 0 : 1)}
                       {unit}
                     </span>

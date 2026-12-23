@@ -1,3 +1,149 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg-page: #020617;
+  --bg-card: rgba(15, 23, 42, 0.78);
+  --bg-card-solid: #0f172a;
+  --bg-inset: rgba(2, 6, 23, 0.65);
+  --bg-elevated: #1e293b;
+  --bg-hover: rgba(30, 41, 59, 0.45);
+  --border-subtle: #1e293b;
+  --border-strong: #334155;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #64748b;
+  --primary: #10b981;
+  --primary-hover: #34d399;
+  --primary-contrast: #020617;
+  --secondary: #38bdf8;
+  --secondary-hover: #7dd3fc;
+  --secondary-contrast: #020617;
+  --accent-decode: #34d399;
+  --accent-prefill: #38bdf8;
+  --accent-prompt: #a78bfa;
+  --accent-completion: #fbbf24;
+  --accent-latency: #f43f5e;
+  --chart-grid: #1e293b;
+  --chart-axis: #64748b;
+  --chart-crosshair: #475569;
+  --chart-capacity: #94a3b8;
+  --chart-tooltip-bg: rgba(2, 6, 23, 0.96);
+  --chart-tooltip-border: #334155;
+  --chart-tooltip-text: #f1f5f9;
+  --badge-ok-bg: rgba(16, 185, 129, 0.14);
+  --badge-ok-border: rgba(16, 185, 129, 0.35);
+  --badge-ok-text: #6ee7b7;
+  --badge-info-bg: rgba(56, 189, 248, 0.12);
+  --badge-info-border: rgba(56, 189, 248, 0.32);
+  --badge-info-text: #7dd3fc;
+  --badge-violet-bg: rgba(139, 92, 246, 0.12);
+  --badge-violet-border: rgba(139, 92, 246, 0.35);
+  --badge-violet-text: #c4b5fd;
+  --badge-warn-bg: rgba(245, 158, 11, 0.12);
+  --badge-warn-border: rgba(245, 158, 11, 0.35);
+  --badge-warn-text: #fcd34d;
+  --badge-err-bg: rgba(244, 63, 94, 0.12);
+  --badge-err-border: rgba(244, 63, 94, 0.35);
+  --badge-err-text: #fda4af;
+  --track-bg: #1e293b;
+  --pill-active-bg: rgba(16, 185, 129, 0.16);
+  --pill-active-border: rgba(16, 185, 129, 0.45);
+  --pill-active-text: #6ee7b7;
+  --banner-warn-bg: rgba(245, 158, 11, 0.12);
+  --banner-warn-border: rgba(245, 158, 11, 0.35);
+  --banner-warn-text: #fef3c7;
+  --banner-warn-strong: #fcd34d;
+  --banner-err-bg: rgba(244, 63, 94, 0.12);
+  --banner-err-border: rgba(244, 63, 94, 0.35);
+  --banner-err-text: #ffe4e6;
+  --banner-err-strong: #fda4af;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-page: #f8f7fc;
+  --bg-card: #ffffff;
+  --bg-card-solid: #ffffff;
+  --bg-inset: #f2eef9;
+  --bg-elevated: #eae4f5;
+  --bg-hover: #f2eef9;
+  --border-subtle: #ddd6ec;
+  --border-strong: #c4b8dc;
+  --text-primary: #1e1b2e;
+  --text-secondary: #3f3955;
+  --text-muted: #5b5470;
+  --primary: #734c9b;
+  --primary-hover: #623f86;
+  --primary-contrast: #ffffff;
+  --secondary: #1e639b;
+  --secondary-hover: #18517f;
+  --secondary-contrast: #ffffff;
+  --accent-decode: #047857;
+  --accent-prefill: #0369a1;
+  --accent-prompt: #6d28d9;
+  --accent-completion: #b45309;
+  --accent-latency: #be123c;
+  --chart-grid: #ddd6ec;
+  --chart-axis: #5b5470;
+  --chart-crosshair: #9a8eb8;
+  --chart-capacity: #5b5470;
+  --chart-tooltip-bg: rgba(255, 255, 255, 0.98);
+  --chart-tooltip-border: #c4b8dc;
+  --chart-tooltip-text: #1e1b2e;
+  --badge-ok-bg: #eae4f5;
+  --badge-ok-border: rgba(115, 76, 155, 0.4);
+  --badge-ok-text: #734c9b;
+  --badge-info-bg: #e7f1fa;
+  --badge-info-border: rgba(30, 99, 155, 0.35);
+  --badge-info-text: #1e639b;
+  --badge-violet-bg: #eae4f5;
+  --badge-violet-border: rgba(184, 59, 116, 0.35);
+  --badge-violet-text: #6d28d9;
+  --badge-warn-bg: #fef3c7;
+  --badge-warn-border: rgba(146, 64, 14, 0.35);
+  --badge-warn-text: #92400e;
+  --badge-err-bg: #ffe4e6;
+  --badge-err-border: rgba(190, 18, 60, 0.35);
+  --badge-err-text: #be123c;
+  --track-bg: #e2dcf0;
+  --pill-active-bg: #eae4f5;
+  --pill-active-border: rgba(115, 76, 155, 0.5);
+  --pill-active-text: #734c9b;
+  --banner-warn-bg: #fffbeb;
+  --banner-warn-border: rgba(180, 83, 9, 0.38);
+  --banner-warn-text: #78350f;
+  --banner-warn-strong: #92400e;
+  --banner-err-bg: #fff1f2;
+  --banner-err-border: rgba(190, 18, 60, 0.35);
+  --banner-err-text: #881337;
+  --banner-err-strong: #be123c;
+}
+
+body {
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+@keyframes ambientPulse {
+  0%, 100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.88);
+  }
+}
+
+.ambient-dot {
+  animation: ambientPulse 2400ms ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-dot {
+    animation: none;
+  }
+}
