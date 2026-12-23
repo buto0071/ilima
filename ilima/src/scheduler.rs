@@ -32,6 +32,10 @@ pub struct NodeCapabilities {
     pub shared_vram_mb: u64,
     /// Optional GPU compute utilization percentage (0.0..=100.0).
     pub gpu_util_pct: Option<f32>,
+    /// Live receive throughput across non-loopback interfaces (Mbps).
+    pub net_rx_mbps: f64,
+    /// Live transmit throughput across non-loopback interfaces (Mbps).
+    pub net_tx_mbps: f64,
 }
 
 impl Default for NodeCapabilities {
@@ -54,6 +58,8 @@ impl Default for NodeCapabilities {
             used_vram_mb: 0,
             shared_vram_mb: 0,
             gpu_util_pct: None,
+            net_rx_mbps: 0.0,
+            net_tx_mbps: 0.0,
         }
     }
 }

@@ -373,6 +373,8 @@ pub async fn start_server(
                         .take()
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or_else(|| d_prompt_s + d_pred_s);
+                    let (net_tx_mbps, net_rx_mbps, rpc_rtt_ms) =
+                        metrics_state.telemetry.latest_network_snapshot();
                     metrics_state.telemetry.record_token_metric(TokenMetricRecord {
                         ts_ms: telemetry::now_ms(),
                         model: model_name,
@@ -385,6 +387,9 @@ pub async fn start_server(
                         draft_acceptance_pct: None,
                         elapsed_secs: elapsed,
                         streamed: true,
+                        net_tx_mbps,
+                        net_rx_mbps,
+                        rpc_rtt_ms,
                     });
                 }
                 prev_prompt_n = m.prompt_tokens_total;
@@ -715,6 +720,8 @@ async fn run_inference(
                 }
             };
             if tps.is_some() {
+                let (net_tx_mbps, net_rx_mbps, rpc_rtt_ms) =
+                    state.telemetry.latest_network_snapshot();
                 state.telemetry.record_token_metric(TokenMetricRecord {
                     ts_ms: telemetry::now_ms(),
                     model: model_name,
@@ -727,6 +734,9 @@ async fn run_inference(
                     draft_acceptance_pct: None,
                     elapsed_secs: seconds,
                     streamed: false,
+                    net_tx_mbps,
+                    net_rx_mbps,
+                    rpc_rtt_ms,
                 });
             }
             println!("Generated {} chars in {:.1}s ({:?} tok/s)", text.len(), seconds, tps);
@@ -893,6 +903,8 @@ async fn openai_chat_completions(
         let parsed = telemetry::parse_timings_from_json(&body);
         if parsed.has_data() {
             let elapsed_secs = started.elapsed().as_secs_f64();
+            let (net_tx_mbps, net_rx_mbps, rpc_rtt_ms) =
+                state.telemetry.latest_network_snapshot();
             state.telemetry.record_token_metric(TokenMetricRecord {
                 ts_ms: telemetry::now_ms(),
                 model: model_name,
@@ -905,6 +917,9 @@ async fn openai_chat_completions(
                 draft_acceptance_pct: parsed.draft_acceptance_pct,
                 elapsed_secs,
                 streamed: false,
+                net_tx_mbps,
+                net_rx_mbps,
+                rpc_rtt_ms,
             });
         }
         drop(turn);

@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Cpu, HardDrive, Server } from 'lucide-react';
+import { AlertTriangle, Cpu, HardDrive, Network, Server } from 'lucide-react';
 import type { NodeTelemetry } from '../types';
 import { TimeSeriesChart } from './TimeSeriesChart';
 
@@ -155,6 +155,35 @@ export const NodeTelemetryCard: React.FC<NodeTelemetryCardProps> = ({ node }) =>
             {latest.cpu_cores} logical cores
           </div>
         </div>
+      </div>
+
+      {/* Network strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-1.5 text-[11px]">
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1 text-slate-400">
+            <Network className="w-3.5 h-3.5 text-sky-400" />
+            Network
+          </span>
+          <span className="font-mono text-sky-300">
+            TX {(latest.net_tx_mbps ?? 0).toFixed(1)} Mbps
+          </span>
+          <span className="font-mono text-emerald-300">
+            RX {(latest.net_rx_mbps ?? 0).toFixed(1)} Mbps
+          </span>
+        </div>
+        {latest.rtt_ms != null && (
+          <span
+            className={`font-mono px-2 py-0.5 rounded-full border text-[10px] ${
+              latest.rtt_ms < 2
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : latest.rtt_ms <= 10
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            }`}
+          >
+            RTT {latest.rtt_ms.toFixed(2)} ms
+          </span>
+        )}
       </div>
 
       {/* Per-machine utilization chart */}

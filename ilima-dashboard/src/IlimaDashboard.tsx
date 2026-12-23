@@ -202,6 +202,50 @@ export default function IlimaDashboard() {
     };
   }, [nodes]);
 
+  // Network bandwidth (Coordinator TX/RX Mbps) and Worker RPC RTT (ms) over time
+  const networkCharts = useMemo(() => {
+    const BUCKET_MS = 5000;
+    const MAX_BUCKETS = 120;
+    const coord = nodes.find((n) => n.latest.role === 'Coordinator') ?? nodes[0];
+    const coordHist = coord ? coord.history.slice(-MAX_BUCKETS) : [];
+
+    const workers = nodes.filter((n) => n.latest.role !== 'Coordinator');
+    const rttBucketSet = new Set<number>();
+    for (const w of workers) {
+      for (const s of w.history) {
+        if (s.rtt_ms != null) {
+          rttBucketSet.add(Math.floor(s.ts_ms / BUCKET_MS) * BUCKET_MS);
+        }
+      }
+    }
+    const rttBuckets = Array.from(rttBucketSet)
+      .sort((a, b) => a - b)
+      .slice(-MAX_BUCKETS);
+    const workerColors = ['#f43f5e', '#fbbf24', '#a78bfa', '#34d399'];
+    const rttSeries = workers.map((w, idx) => {
+      const byBucket = new Map<number, number>();
+      for (const s of w.history) {
+        if (s.rtt_ms != null) {
+          byBucket.set(Math.floor(s.ts_ms / BUCKET_MS) * BUCKET_MS, s.rtt_ms);
+        }
+      }
+      return {
+        key: w.node_id,
+        label: `${w.latest.hostname || w.node_id} RTT`,
+        color: workerColors[idx % workerColors.length],
+        values: rttBuckets.map((b) => byBucket.get(b) ?? null),
+      };
+    });
+
+    return {
+      bwLabels: coordHist.map((s) => fmtTime(s.ts_ms)),
+      txValues: coordHist.map((s) => s.net_tx_mbps ?? 0),
+      rxValues: coordHist.map((s) => s.net_rx_mbps ?? 0),
+      rttLabels: rttBuckets.map((b) => fmtTime(b)),
+      rttSeries,
+    };
+  }, [nodes]);
+
   const activeSlot = slots.find((s) => s.is_processing) ?? slots[0];
   const slotBusy = Boolean(activeSlot?.is_processing);
   const slotDecoded = activeSlot?.next_token?.[0]?.n_decoded ?? 0;
@@ -530,6 +574,42 @@ export default function IlimaDashboard() {
           />
         </section>
 
+        {/* Network Bandwidth & Worker RPC Latency Charts */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <TimeSeriesChart
+            title="Network Bandwidth Over Time"
+            subtitle="Coordinator transmit & receive throughput across LAN interfaces (Mbps)"
+            labels={networkCharts.bwLabels}
+            unit=" Mbps"
+            height={190}
+            emptyMessage="Waiting for network throughput samples…"
+            series={[
+              {
+                key: 'tx',
+                label: 'TX Mbps',
+                color: '#38bdf8',
+                values: networkCharts.txValues,
+              },
+              {
+                key: 'rx',
+                label: 'RX Mbps',
+                color: '#34d399',
+                values: networkCharts.rxValues,
+              },
+            ]}
+          />
+
+          <TimeSeriesChart
+            title="Worker RPC Latency Over Time"
+            subtitle="TCP round-trip time from Coordinator to Worker rpc-server (ms)"
+            labels={networkCharts.rttLabels}
+            unit=" ms"
+            height={190}
+            emptyMessage="Connect a Worker node to plot RPC latency."
+            series={networkCharts.rttSeries}
+          />
+        </section>
+
         {/* Connected Machines */}
         <section className="flex flex-col gap-3">
           <div className="flex items-center justify-between">
@@ -591,6 +671,7 @@ export default function IlimaDashboard() {
                     <th className="py-2 pr-3 font-medium text-right">Prefill</th>
                     <th className="py-2 pr-3 font-medium text-right">Decode</th>
                     <th className="py-2 pr-3 font-medium text-right">Accept</th>
+                    <th className="py-2 pr-3 font-medium text-right">RTT</th>
                     <th className="py-2 font-medium text-right">Duration</th>
                   </tr>
                 </thead>
@@ -628,6 +709,11 @@ export default function IlimaDashboard() {
                         <td className="py-2 pr-3 text-right text-amber-300">
                           {r.draft_acceptance_pct != null
                             ? `${r.draft_acceptance_pct.toFixed(1)}%`
+                            : '—'}
+                        </td>
+                        <td className="py-2 pr-3 text-right text-sky-300">
+                          {r.rpc_rtt_ms != null
+                            ? `${r.rpc_rtt_ms.toFixed(2)}ms`
                             : '—'}
                         </td>
                         <td className="py-2 text-right text-slate-400">

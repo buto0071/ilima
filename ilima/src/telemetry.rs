@@ -32,6 +32,12 @@ pub struct NodeSample {
     pub total_vram_mb: u64,
     pub shared_vram_mb: u64,
     pub gpu_util_pct: Option<f32>,
+    #[serde(default)]
+    pub net_rx_mbps: f64,
+    #[serde(default)]
+    pub net_tx_mbps: f64,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,6 +53,12 @@ pub struct TokenMetricRecord {
     pub draft_acceptance_pct: Option<f64>,
     pub elapsed_secs: f64,
     pub streamed: bool,
+    #[serde(default)]
+    pub net_tx_mbps: Option<f64>,
+    #[serde(default)]
+    pub net_rx_mbps: Option<f64>,
+    #[serde(default)]
+    pub rpc_rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -165,6 +177,28 @@ impl TelemetryStore {
         };
         let now = now_ms();
         now.saturating_sub(last.ts_ms) <= window.as_millis() as u64
+    }
+
+    /// Returns `(coordinator_tx_mbps, coordinator_rx_mbps, max_worker_rtt_ms)` from the latest node samples.
+    pub fn latest_network_snapshot(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let Ok(inner) = self.inner.lock() else {
+            return (None, None, None);
+        };
+        let mut tx: Option<f64> = None;
+        let mut rx: Option<f64> = None;
+        let mut max_rtt: Option<f64> = None;
+        for samples in inner.node_history.values() {
+            let Some(latest) = samples.back() else {
+                continue;
+            };
+            if latest.role == "Coordinator" {
+                tx = Some(latest.net_tx_mbps);
+                rx = Some(latest.net_rx_mbps);
+            } else if let Some(rtt) = latest.rtt_ms {
+                max_rtt = Some(max_rtt.map_or(rtt, |m| m.max(rtt)));
+            }
+        }
+        (tx, rx, max_rtt)
     }
 
     pub fn record_node_sample(&self, sample: NodeSample) {
@@ -452,6 +486,7 @@ impl Drop for SseMetricsTap {
                     None
                 }
             });
+            let (net_tx_mbps, net_rx_mbps, rpc_rtt_ms) = self.store.latest_network_snapshot();
             self.store.record_token_metric(TokenMetricRecord {
                 ts_ms: now_ms(),
                 model: self.model.clone(),
@@ -464,6 +499,9 @@ impl Drop for SseMetricsTap {
                 draft_acceptance_pct: self.latest.draft_acceptance_pct,
                 elapsed_secs,
                 streamed: true,
+                net_tx_mbps,
+                net_rx_mbps,
+                rpc_rtt_ms,
             });
         }
     }
@@ -583,6 +621,9 @@ pub fn spawn_local_hardware_sampler(
         total_vram_mb: initial_total_vram_mb,
         shared_vram_mb: 0,
         gpu_util_pct: None,
+        net_rx_mbps: 0.0,
+        net_tx_mbps: 0.0,
+        rtt_ms: None,
     };
     let shared = Arc::new(Mutex::new(initial));
     let shared_bg = shared.clone();
@@ -595,6 +636,8 @@ pub fn spawn_local_hardware_sampler(
                 return;
             }
         };
+        let mut networks = sysinfo::Networks::new_with_refreshed_list().ok();
+        let mut last_net_ts = std::time::Instant::now();
         sys.refresh_memory();
         sys.refresh_cpu_usage();
         std::thread::sleep(Duration::from_millis(250));
@@ -605,6 +648,28 @@ pub fn spawn_local_hardware_sampler(
             let cpu_usage_pct = sys.global_cpu_usage();
             let total_ram_mb = sys.total_memory() / (1024 * 1024);
             let used_ram_mb = sys.used_memory() / (1024 * 1024);
+
+            let (net_rx_mbps, net_tx_mbps) = if let Some(ref mut nets) = networks {
+                nets.refresh(true);
+                let elapsed = last_net_ts.elapsed().as_secs_f64().max(0.05);
+                last_net_ts = std::time::Instant::now();
+                let mut rx_bytes: u64 = 0;
+                let mut tx_bytes: u64 = 0;
+                for (name, data) in nets.iter() {
+                    let lower = name.to_string_lossy().to_ascii_lowercase();
+                    if lower == "lo" || lower.contains("loopback") {
+                        continue;
+                    }
+                    rx_bytes = rx_bytes.saturating_add(data.received());
+                    tx_bytes = tx_bytes.saturating_add(data.transmitted());
+                }
+                let rx = (rx_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+                let tx = (tx_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+                (rx, tx)
+            } else {
+                (0.0, 0.0)
+            };
+
             let (used_vram_mb, total_vram_mb, shared_vram_mb, gpu_util_pct) =
                 probe_live_gpu_usage(initial_total_vram_mb);
 
@@ -622,6 +687,9 @@ pub fn spawn_local_hardware_sampler(
                 total_vram_mb,
                 shared_vram_mb,
                 gpu_util_pct,
+                net_rx_mbps,
+                net_tx_mbps,
+                rtt_ms: None,
             };
 
             if let Ok(mut guard) = shared_bg.lock() {
@@ -696,6 +764,9 @@ mod tests {
                 draft_acceptance_pct: Some(85.0),
                 elapsed_secs: 5.0,
                 streamed: false,
+                net_tx_mbps: Some(210.5),
+                net_rx_mbps: Some(180.2),
+                rpc_rtt_ms: Some(0.45),
             });
             store.record_token_metric(TokenMetricRecord {
                 ts_ms: 2,
@@ -709,6 +780,9 @@ mod tests {
                 draft_acceptance_pct: Some(90.0),
                 elapsed_secs: 5.0,
                 streamed: true,
+                net_tx_mbps: None,
+                net_rx_mbps: None,
+                rpc_rtt_ms: None,
             });
         }
 
@@ -747,6 +821,9 @@ mod tests {
                 total_vram_mb: 16000,
                 shared_vram_mb: 0,
                 gpu_util_pct: None,
+                net_rx_mbps: 12.0,
+                net_tx_mbps: 15.0,
+                rtt_ms: None,
             });
         }
         let snap = store.snapshot();
@@ -779,5 +856,73 @@ llamacpp:requests_processing 1
         assert_eq!(m.prompt_tok_s, Some(455.1));
         assert_eq!(m.decode_tok_s, Some(40.0));
         assert_eq!(m.requests_processing, 1);
+    }
+
+    #[test]
+    fn test_network_fields_default_and_snapshot() {
+        // Legacy JSONL record without network fields must deserialize cleanly
+        let legacy = json!({
+            "ts_ms": 100,
+            "model": "Qwen.gguf",
+            "drafter": null,
+            "tensor_split": null,
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "prompt_tok_s": 50.0,
+            "decode_tok_s": 25.0,
+            "draft_acceptance_pct": null,
+            "elapsed_secs": 1.0,
+            "streamed": false
+        });
+        let rec: TokenMetricRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(rec.net_tx_mbps, None);
+        assert_eq!(rec.net_rx_mbps, None);
+        assert_eq!(rec.rpc_rtt_ms, None);
+
+        let path = temp_jsonl("netsnap");
+        let store = TelemetryStore::new(path.clone());
+        store.record_node_sample(NodeSample {
+            ts_ms: 1,
+            node_id: "coordinator".to_string(),
+            hostname: "coord".to_string(),
+            role: "Coordinator".to_string(),
+            gpu_name: None,
+            cpu_usage_pct: 5.0,
+            cpu_cores: 8,
+            used_ram_mb: 1000,
+            total_ram_mb: 16000,
+            used_vram_mb: 2000,
+            total_vram_mb: 16000,
+            shared_vram_mb: 0,
+            gpu_util_pct: None,
+            net_rx_mbps: 120.0,
+            net_tx_mbps: 240.0,
+            rtt_ms: None,
+        });
+        store.record_node_sample(NodeSample {
+            ts_ms: 2,
+            node_id: "worker-1".to_string(),
+            hostname: "worker".to_string(),
+            role: "Worker".to_string(),
+            gpu_name: None,
+            cpu_usage_pct: 4.0,
+            cpu_cores: 8,
+            used_ram_mb: 1000,
+            total_ram_mb: 16000,
+            used_vram_mb: 3000,
+            total_vram_mb: 8000,
+            shared_vram_mb: 0,
+            gpu_util_pct: None,
+            net_rx_mbps: 230.0,
+            net_tx_mbps: 115.0,
+            rtt_ms: Some(0.62),
+        });
+        assert_eq!(
+            store.latest_network_snapshot(),
+            (Some(240.0), Some(120.0), Some(0.62))
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }
