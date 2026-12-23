@@ -1,34 +1,22 @@
 use axum::{
-    extract::{State, Json, Multipart, DefaultBodyLimit},
+    extract::{Json, State},
     routing::{get, post},
     Router,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
-use crate::inference::InferenceEngine;
 use crate::scheduler::Scheduler;
-use crate::message::Message;
 use crate::backend::llama_cpp::LlamaCppBackend;
-use crate::inference_config::InferenceConfig;
 use crate::cluster_config::ClusterConfig;
-use std::io::Write;
-use std::collections::HashMap;
-use tokio::sync::{mpsc, oneshot};
 
 
 #[derive(Clone)]
 pub struct AppState {
-    pub inference_engine: Arc<Mutex<Option<InferenceEngine>>>,
     pub scheduler: Arc<Mutex<Scheduler>>,
-    #[allow(dead_code)]
-    pub p2p_sender: mpsc::Sender<Message>,
-    #[allow(dead_code)]
-    pub pending_requests: Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>,
     pub server_process: Arc<Mutex<Option<std::process::Child>>>,
     pub current_config: Arc<Mutex<Option<ServerConfig>>>,
     pub model_status: Arc<Mutex<ModelStatus>>,
-    pub optimization_config: Arc<Mutex<InferenceConfig>>,
     pub cluster: Arc<Mutex<ClusterConfig>>,
     /// Only one question is sent to llama-server at a time; others wait here (a simple queue).
     pub inference_queue: Arc<tokio::sync::Mutex<()>>,
@@ -62,6 +50,7 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
     let mut cfg = state.cluster.lock().unwrap().clone();
     crate::runtime_manager::ensure_runtime_ready(&mut cfg).await;
     state.cluster.lock().unwrap().llama_bin_dir = cfg.llama_bin_dir.clone();
+    let mut cfg = cfg.effective_for_model(&model_path);
 
     let peers_empty = state.scheduler.lock().unwrap().peers.is_empty();
     if cfg.workers.is_empty() && peers_empty {
@@ -157,21 +146,14 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
 }
 
 pub async fn start_server(
-    inference_engine: Arc<Mutex<Option<InferenceEngine>>>,
     scheduler: Arc<Mutex<Scheduler>>,
-    p2p_sender: mpsc::Sender<Message>,
-    pending_requests: Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>,
     cluster: ClusterConfig,
 ) {
     let state = AppState {
-        inference_engine,
         scheduler,
-        p2p_sender,
-        pending_requests,
         server_process: Arc::new(Mutex::new(None)),
         current_config: Arc::new(Mutex::new(None)),
         model_status: Arc::new(Mutex::new(ModelStatus::Offline)),
-        optimization_config: Arc::new(Mutex::new(InferenceConfig::default())),
         cluster: Arc::new(Mutex::new(cluster.clone())),
         inference_queue: Arc::new(tokio::sync::Mutex::new(())),
         load_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -297,25 +279,27 @@ pub async fn start_server(
         .route("/api/inference", post(run_inference))
         .route("/v1/models", get(openai_list_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
-        .route("/api/upload", post(upload_model))
         .route("/api/cluster", get(get_cluster))
         .route("/api/cluster/reload", post(reload_cluster_handler))
-        .route("/api/optimization/config", get(get_optimization_config))
-        .route("/api/optimization/config", post(set_optimization_config))
-        .route("/api/optimization/stats", get(get_optimization_stats))
-        .route("/api/scheduler/stats", get(get_scheduler_stats))
         .route("/download/{filename}", get(download_agent_binary))
         .route("/join", get(join_worker_script))
         .nest_service("/runtime", tower_http::services::ServeDir::new(cluster.llama_bin_dir.clone()))
         .nest_service("/models", tower_http::services::ServeDir::new("models"))
         .fallback_service(tower_http::services::ServeDir::new(dashboard_dir))
-        .layer(DefaultBodyLimit::disable())
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    let listener = match tokio::net::TcpListener::bind("0.0.0.0:3000").await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Failed to bind dashboard API on 0.0.0.0:3000: {}", e);
+            return;
+        }
+    };
     println!("Dashboard API listening on http://0.0.0.0:3000");
-    axum::serve(listener, app).await.unwrap();
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("Dashboard API server error: {}", e);
+    }
 }
 
 async fn get_cluster(State(state): State<AppState>) -> Json<Value> {
@@ -455,77 +439,6 @@ async fn list_models(State(state): State<AppState>) -> Json<Value> {
         .map(|(fname, _)| fname)
         .collect();
     Json(json!({ "models": models }))
-}
-
-async fn upload_model(mut multipart: Multipart) -> Json<Value> {
-    let mut repo_id: Option<String> = None;
-    let mut file_name: Option<String> = None;
-    
-    while let Ok(Some(field)) = multipart.next_field().await {
-        if let Some(name) = field.name() {
-            match name {
-                "repo_id" => {
-                    if let Ok(val) = field.text().await {
-                        if !val.is_empty() {
-                            println!("Received HF Repo ID: {}", val);
-                            repo_id = Some(val);
-                        }
-                    }
-                }
-                "model" => {
-                    if let Some(raw_fname) = field.file_name() {
-                        // Sanitize filename to prevent path traversal (`../../`)
-                        let safe_fname = std::path::Path::new(raw_fname)
-                            .file_name()
-                            .map(|f| f.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        if safe_fname.is_empty() {
-                            return Json(json!({ "error": "Invalid model filename" }));
-                        }
-                        let path = format!("models/{}", safe_fname);
-                        file_name = Some(safe_fname);
-                        
-                        // Read bytes
-                         let data = match field.bytes().await {
-                            Ok(bytes) => bytes,
-                            Err(e) => return Json(json!({ "error": format!("Failed to read bytes: {}", e) })),
-                        };
-
-                        if let Ok(mut file) = std::fs::File::create(&path) {
-                            if file.write_all(&data).is_err() {
-                                 return Json(json!({ "error": "Failed to write model file" }));
-                            }
-                            println!("Uploaded model: {}", path);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // After processing fields, if we have both model name and repo_id, fetch tokenizer
-    if let (Some(model_name), Some(repo)) = (file_name.clone(), repo_id) {
-        println!("Attempting to auto-download tokenizer from {}", repo);
-        tokio::spawn(async move {
-            let url = format!("https://huggingface.co/{}/resolve/main/tokenizer.json", repo);
-            let target_path = format!("models/{}.tokenizer.json", model_name);
-            let client = reqwest::Client::new();
-            if let Ok(resp) = client.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                         let _ = std::fs::write(target_path, bytes);
-                    }
-                }
-            }
-        });
-    }
-
-    if let Some(fname) = file_name {
-        Json(json!({ "status": "uploaded", "filename": fname }))
-    } else {
-        Json(json!({ "error": "No model file found in request" }))
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -749,131 +662,6 @@ async fn openai_chat_completions(
     }
 }
 
-// Optimization configuration endpoints
-
-#[derive(serde::Deserialize)]
-struct SetOptimizationConfigRequest {
-    preset: Option<String>, // "high_performance", "low_memory", "balanced"
-    config: Option<InferenceConfig>,
-}
-
-async fn get_optimization_config(State(state): State<AppState>) -> Json<Value> {
-    let config = state.optimization_config.lock().unwrap().clone();
-    
-    Json(json!({
-        "config": {
-            "quantization": {
-                "bits": format!("{:?}", config.quantization.bits),
-                "enabled": config.quantization.enabled,
-                "block_size": config.quantization.block_size,
-                "memory_reduction": config.quantization.memory_reduction_factor(),
-                "expected_speedup": config.quantization.expected_speedup(),
-            },
-            "enable_prefetch": config.enable_prefetch,
-            "cache_size_mb": config.cache_size_mb,
-            "max_batch_size": config.max_batch_size,
-        }
-    }))
-}
-
-async fn set_optimization_config(
-    State(state): State<AppState>,
-    Json(payload): Json<SetOptimizationConfigRequest>,
-) -> Json<Value> {
-    let new_config = if let Some(preset) = payload.preset {
-        match preset.as_str() {
-            "high_performance" => InferenceConfig::high_performance(),
-            "low_memory" => InferenceConfig::low_memory(),
-            "balanced" => InferenceConfig::balanced(),
-            _ => return Json(json!({ "error": "Invalid preset. Use: high_performance, low_memory, or balanced" })),
-        }
-    } else if let Some(config) = payload.config {
-        config
-    } else {
-        return Json(json!({ "error": "Must provide either 'preset' or 'config'" }));
-    };
-
-    // Validate config
-    if let Err(e) = new_config.validate() {
-        return Json(json!({ "error": format!("Invalid configuration: {}", e) }));
-    }
-
-    // Update stored config
-    {
-        let mut config = state.optimization_config.lock().unwrap();
-        *config = new_config.clone();
-    }
-
-    println!("Updated optimization configuration:");
-    println!("{}", new_config.summary());
-
-    Json(json!({
-        "status": "updated",
-        "config": {
-            "quantization": {
-                "bits": format!("{:?}", new_config.quantization.bits),
-                "enabled": new_config.quantization.enabled,
-                "memory_reduction": new_config.quantization.memory_reduction_factor(),
-                "expected_speedup": new_config.quantization.expected_speedup(),
-            },
-            "enable_prefetch": new_config.enable_prefetch,
-            "cache_size_mb": new_config.cache_size_mb,
-            "max_batch_size": new_config.max_batch_size,
-        }
-    }))
-}
-
-async fn get_optimization_stats(State(state): State<AppState>) -> Json<Value> {
-    let engine_guard = state.inference_engine.lock().unwrap();
-    
-    let cache_stats = if let Some(engine) = engine_guard.as_ref() {
-        engine.cache_stats().map(|stats| {
-            json!({
-                "entries": stats.entries,
-                "size_mb": stats.size_bytes as f64 / 1024.0 / 1024.0,
-                "max_size_mb": stats.max_size_bytes as f64 / 1024.0 / 1024.0,
-                "utilization": (stats.size_bytes as f64 / stats.max_size_bytes.max(1) as f64) * 100.0,
-            })
-        })
-    } else {
-        None
-    };
-
-    Json(json!({
-        "cache": cache_stats.unwrap_or(json!({ "status": "no_engine_loaded" })),
-    }))
-}
-
-async fn get_scheduler_stats(State(state): State<AppState>) -> Json<Value> {
-    let scheduler = state.scheduler.lock().unwrap();
-    let stats = scheduler.get_stats();
-
-    let peers_detail: Vec<Value> = scheduler.peers.values().map(|p| {
-        json!({
-            "id": p.id.to_string(),
-            "status": p.status,
-            "load": p.current_load,
-            "capabilities": {
-                "total_ram_mb": p.capabilities.total_ram_mb,
-                "available_ram_mb": p.capabilities.available_ram_mb,
-                "total_vram_mb": p.capabilities.total_vram_mb,
-                "available_vram_mb": p.capabilities.available_vram_mb,
-                "cpu_cores": p.capabilities.cpu_cores,
-                "has_gpu": p.capabilities.has_gpu,
-                "gpu_name": p.capabilities.gpu_name,
-            }
-        })
-    }).collect();
-
-    Json(json!({
-        "total_peers": stats.total_peers,
-        "active_peers": stats.active_peers,
-        "gpu_peers": stats.gpu_peers,
-        "avg_load": stats.avg_load,
-        "peers": peers_detail,
-    }))
-}
-
 /// Streams the running `ilima.exe` binary and its companion MinGW runtime DLLs over the LAN.
 async fn download_agent_binary(
     axum::extract::Path(filename): axum::extract::Path<String>,
@@ -952,64 +740,173 @@ async fn join_worker_script(headers: axum::http::HeaderMap) -> axum::response::R
             .unwrap_or_else(|| "127.0.0.1".to_string())
     });
 
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
+    let script_template = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint uMode);' -Name WinErr -Namespace Ilima -ErrorAction SilentlyContinue
+try { [Ilima.WinErr]::SetErrorMode(0x8003) | Out-Null } catch {}
+
 $WorkDir = Join-Path $HOME "ilima-worker"
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 Set-Location $WorkDir
-Get-Process ilima, rpc-server, ggml-rpc-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-Write-Host "[Ilima] Downloading ilima.exe and runtime DLLs from Coordinator ({coordinator_ip}:3000)..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri "http://{coordinator_ip}:3000/download/ilima.exe" -OutFile "ilima.exe"
+Get-Process ilima, rpc-server, ggml-rpc-server, llama-server -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
+
+Write-Host "[Ilima] Downloading ilima.exe and runtime DLLs from Coordinator (__COORDINATOR_IP__:3000)..." -ForegroundColor Cyan
+Invoke-WebRequest -UseBasicParsing -Uri "http://__COORDINATOR_IP__:3000/download/ilima.exe" -OutFile "ilima.exe"
 Unblock-File -Path "ilima.exe" -ErrorAction SilentlyContinue
-foreach ($f in @("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")) {{
-    try {{
-        Invoke-WebRequest -Uri "http://{coordinator_ip}:3000/download/$f" -OutFile $f -ErrorAction Stop
+foreach ($f in @("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")) {
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "http://__COORDINATOR_IP__:3000/download/$f" -OutFile $f -ErrorAction Stop
         Unblock-File -Path $f -ErrorAction SilentlyContinue
-    }} catch {{}}
-}}
+    } catch {}
+}
 New-NetFirewallRule -DisplayName "Ilima Worker" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 50052,4001-4100 -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
 New-NetFirewallRule -DisplayName "Ilima mDNS" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -Profile Private,Domain -ErrorAction SilentlyContinue | Out-Null
 
-$RuntimeDir = Join-Path $WorkDir "runtime"
-$LocalCudaDir = Get-ChildItem -Path "$HOME\Downloads", "C:\Users\*\Downloads" -Directory -Filter "llama-b12503*cuda*" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-if ($LocalCudaDir -and (Test-Path "$LocalCudaDir\ggml-rpc-server.exe")) {{
-    Write-Host "[Ilima] Detected native CUDA b12503 runtime at $LocalCudaDir" -ForegroundColor Green
-    $SelectedBinDir = $LocalCudaDir
-}} else {{
+function Invoke-NativeQuiet([string]$ExePath, [string]$Arguments, [int]$TimeoutMs = 10000) {
+    if (-not (Test-Path $ExePath)) { return $null }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = $Arguments
+    $psi.WorkingDirectory = Split-Path $ExePath
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        if (-not $p.Start()) { return $null }
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            try { $p.Kill() } catch {}
+            return "__TIMEOUT__"
+        }
+        $p.WaitForExit()
+        return ($outTask.Result + "`n" + $errTask.Result).Trim()
+    } catch {
+        try { $p.Kill() } catch {}
+        return $null
+    }
+}
+
+function Invoke-ProbeDevices([string]$ExePath, [int]$TimeoutMs = 10000) {
+    return Invoke-NativeQuiet $ExePath "--list-devices" $TimeoutMs
+}
+
+Write-Host "[Ilima] Scanning local Downloads/Desktop for matching CUDA __TAG_PREFIX__* runtime..." -ForegroundColor Cyan
+$SearchRoots = @("$HOME\Downloads", "$HOME\Desktop")
+if (Test-Path "$HOME\Downloads") {
+    $SubDirs = Get-ChildItem -Path "$HOME\Downloads" -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "llama-*" } | Select-Object -ExpandProperty FullName
+    if ($SubDirs) { $SearchRoots += $SubDirs }
+}
+
+$SelectedBinDir = $null
+$DevOut = ""
+
+# 1. Check already-extracted matching CUDA folders (newest build first)
+$CudaDirs = @()
+foreach ($root in $SearchRoots) {
+    if (Test-Path $root) {
+        $CudaDirs += Get-ChildItem -Path $root -Directory -Filter "llama-__TAG_PREFIX__*cuda*" -ErrorAction SilentlyContinue
+    }
+}
+$CudaDirs = $CudaDirs | Sort-Object Name -Descending
+
+if (-not $CudaDirs -or $CudaDirs.Count -eq 0) {
+    $CudaZip = $null
+    foreach ($root in $SearchRoots) {
+        if (Test-Path $root) {
+            $z = Get-ChildItem -Path $root -File -Filter "llama-__TAG_PREFIX__*cuda*.zip" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+            if ($z) { $CudaZip = $z; break }
+        }
+    }
+    if ($CudaZip) {
+        $ExtractDir = Join-Path $WorkDir ($CudaZip.BaseName)
+        New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
+        Write-Host "[Ilima] Extracting $($CudaZip.Name) -> $ExtractDir ..." -ForegroundColor Cyan
+        & tar -xf $CudaZip.FullName -C $ExtractDir
+        $CudaDirs = @(Get-Item $ExtractDir)
+    }
+}
+
+foreach ($cd in $CudaDirs) {
+    $cand = $cd.FullName
+    if (-not (Test-Path "$cand\ggml-rpc-server.exe")) { continue }
+
+    # Auto-unpack companion cudart-llama-bin-win-cuda-*.zip if cublas64_*.dll is missing
+    $hasCublas = @(Get-ChildItem -Path $cand -File -Filter "cublas64_*.dll" -ErrorAction SilentlyContinue).Count -gt 0
+    if (-not $hasCublas) {
+        $parentDir = Split-Path $cand
+        $cudartZip = Get-ChildItem -Path $parentDir, "$HOME\Downloads" -File -Filter "cudart-llama-bin-win-cuda-*.zip" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($cudartZip) {
+            Write-Host "[Ilima] Unpacking companion CUDA runtime ($($cudartZip.Name)) into $cand ..." -ForegroundColor Cyan
+            & tar -xf $cudartZip.FullName -C $cand
+        }
+    }
+
+    Write-Host "[Ilima] Testing CUDA runtime at $cand ..." -ForegroundColor Cyan
+    $probe = Invoke-ProbeDevices "$cand\llama-server.exe" 10000
+    if ($probe -eq "__TIMEOUT__") {
+        Write-Host "[Ilima] CUDA probe timed out at $cand; skipping." -ForegroundColor Yellow
+        continue
+    }
+    if ($probe -and ($probe -match "CUDA\d*:")) {
+        Write-Host "[Ilima] Detected working native CUDA runtime at $cand" -ForegroundColor Green
+        $SelectedBinDir = $cand
+        $DevOut = $probe
+        break
+    } else {
+        Write-Host "[Ilima] CUDA runtime at $cand did not report a CUDA GPU (missing cudart DLLs or driver); trying fallback..." -ForegroundColor Yellow
+    }
+}
+
+# 2. Fallback: sync matching Vulkan runtime from Coordinator
+if (-not $SelectedBinDir) {
+    $RuntimeDir = Join-Path $WorkDir "runtime"
     New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
-    Write-Host "[Ilima] Syncing matching Vulkan GPU runtime (b12503) from Coordinator ({coordinator_ip}:3000/runtime)..." -ForegroundColor Cyan
+    Write-Host "[Ilima] Syncing matching Vulkan GPU runtime (__PINNED_TAG__) from Coordinator (__COORDINATOR_IP__:3000/runtime)..." -ForegroundColor Cyan
     $RuntimeFiles = @(
         "ggml-rpc-server.exe", "ggml-rpc.dll", "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll",
-        "ggml-cpu-x64.dll", "ggml-cpu-zen4.dll", "ggml-cpu-haswell.dll", "libomp.dll",
+        "ggml-cpu-x64.dll", "ggml-cpu-zen4.dll", "ggml-cpu-haswell.dll", "ggml-cpu-alderlake.dll",
+        "ggml-cpu-icelake.dll", "ggml-cpu-skylakex.dll", "libomp.dll",
         "llama-server.exe", "llama-server-impl.dll", "llama-common.dll", "llama.dll", "mtmd.dll"
     )
-    foreach ($rf in $RuntimeFiles) {{
+    foreach ($rf in $RuntimeFiles) {
         $dest = Join-Path $RuntimeDir $rf
-        if (-not (Test-Path $dest)) {{
-            Invoke-WebRequest -Uri "http://{coordinator_ip}:3000/runtime/$rf" -OutFile $dest -ErrorAction SilentlyContinue
-            Unblock-File -Path $dest -ErrorAction SilentlyContinue
-        }}
-    }}
+        Invoke-WebRequest -UseBasicParsing -Uri "http://__COORDINATOR_IP__:3000/runtime/$rf" -OutFile $dest -ErrorAction SilentlyContinue
+        Unblock-File -Path $dest -ErrorAction SilentlyContinue
+    }
     $SelectedBinDir = $RuntimeDir
-}}
-$DevOut = (& "$SelectedBinDir\llama-server.exe" --list-devices 2>&1) -join "`n"
+    $DevOut = Invoke-ProbeDevices "$SelectedBinDir\llama-server.exe" 10000
+}
+
 Write-Host "[Ilima] Verified GPU runtime ready:" -ForegroundColor Green
 Write-Host $DevOut -ForegroundColor Gray
+$VerOut = Invoke-NativeQuiet "$SelectedBinDir\llama-server.exe" "--version" 5000
+if ($VerOut) { Write-Host $VerOut -ForegroundColor DarkGray }
 
-$Json = @{{ llama_bin_dir = $SelectedBinDir; use_wsl = $false; rpc_port = 50052 }} | ConvertTo-Json
+$Json = @{ llama_bin_dir = $SelectedBinDir; use_wsl = $false; rpc_port = 50052 } | ConvertTo-Json
 [System.IO.File]::WriteAllText((Join-Path $WorkDir "ilima.json"), $Json)
 Write-Host "[Ilima] Starting Ilima Worker Node on port 50052..." -ForegroundColor Green
-Start-Job -ScriptBlock {{
+Start-Job -ScriptBlock {
+    param($CoordIp)
+    $ProgressPreference = 'SilentlyContinue'
     Start-Sleep -Seconds 4
-    try {{ Invoke-RestMethod -Method Post -Uri "http://{coordinator_ip}:3000/api/cluster/reload" | Out-Null }} catch {{}}
-}} | Out-Null
+    try { Invoke-RestMethod -Method Post -Uri "http://${CoordIp}:3000/api/cluster/reload" | Out-Null } catch {}
+} -ArgumentList "__COORDINATOR_IP__" | Out-Null
+$ErrorActionPreference = 'Continue'
 & .\ilima.exe worker
-if ($LASTEXITCODE -ne 0) {{
+if ($LASTEXITCODE -ne 0) {
     Write-Host "[Ilima] Worker exited with code: $LASTEXITCODE" -ForegroundColor Red
-}}
-"#
-    );
+}
+"#;
+    let tag_prefix = &crate::runtime_manager::PINNED_LLAMA_TAG[..crate::runtime_manager::PINNED_LLAMA_TAG.len().min(5)];
+    let script = script_template
+        .replace("__COORDINATOR_IP__", &coordinator_ip)
+        .replace("__PINNED_TAG__", crate::runtime_manager::PINNED_LLAMA_TAG)
+        .replace("__TAG_PREFIX__", tag_prefix);
 
     axum::response::Response::builder()
         .status(axum::http::StatusCode::OK)

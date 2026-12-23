@@ -122,11 +122,147 @@ impl LlamaCppBackend {
         }
     }
 
+    /// Dynamically resolves speculative decoding settings (`spec_type`, `draft_model`, `draft_max`,
+    /// `cache_reuse`, and `--spec-draft-sampling`) for the specific `model_path` being loaded so
+    /// switching between different model families in OpenCode/Dashboard never pairs a mismatched drafter.
+    /// Respects explicit per-model `spec_type` or `draft_model` overrides from `ilima.json`.
+    pub fn resolve_speculative_for_model(cfg: &ClusterConfig, model_path: &str) -> ClusterConfig {
+        let mut eff = cfg.effective_for_model(model_path);
+        let explicit_spec_override = cfg
+            .matching_model_override(model_path)
+            .map(|o| o.spec_type.is_some() || o.draft_model.is_some())
+            .unwrap_or(false);
+        if explicit_spec_override {
+            return eff;
+        }
+
+        let mp = Path::new(model_path);
+        if !mp.exists() {
+            return eff;
+        }
+        let model_dir = mp.parent();
+
+        // Helper to strip any `--spec-draft-sampling <val>` pair from extra_server_args
+        let strip_draft_sampling = |args: &mut Vec<String>| {
+            let mut cleaned = Vec::with_capacity(args.len());
+            let mut skip_next = false;
+            for a in args.iter() {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if a == "--spec-draft-sampling" {
+                    skip_next = true;
+                    continue;
+                }
+                cleaned.push(a.clone());
+            }
+            *args = cleaned;
+        };
+
+        // 1. Check for a companion `dflash-*.gguf` drafter in the same folder as `model_path`
+        let mut found_dflash: Option<std::path::PathBuf> = None;
+        if let Some(dir) = model_dir {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                            let lower = fname.to_ascii_lowercase();
+                            if lower.starts_with("dflash-") && lower.ends_with(".gguf") {
+                                found_dflash = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(df_path) = found_dflash {
+            let is_v2 = std::fs::File::open(&df_path)
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 16384];
+                    let n = f.read(&mut buf)?;
+                    buf.truncate(n);
+                    Ok(buf.windows(13).any(|w| w == b"selector_rank")
+                        || buf.windows(8).any(|w| w == b"DFlash-2"))
+                })
+                .unwrap_or(true);
+
+            let spec = if is_v2 { "draft-dflash2" } else { "draft-dflash" };
+            eff.spec_type = Some(spec.to_string());
+            eff.draft_model = Some(df_path.to_string_lossy().to_string());
+            eff.draft_max = 15;
+            eff.cache_reuse = 0; // dflash feature-extraction context does not support --cache-reuse
+            if eff.draft_device.is_none() {
+                eff.draft_device = Self::probe_local_best_device_id(cfg);
+            }
+            if !eff.extra_server_args.iter().any(|a| a == "--spec-draft-sampling") {
+                eff.extra_server_args.push("--spec-draft-sampling".to_string());
+                eff.extra_server_args.push("probabilistic".to_string());
+            }
+            info!(
+                "Auto-configured {} drafter ({}) for {}",
+                spec,
+                df_path.display(),
+                model_path
+            );
+            return eff;
+        }
+
+        // 2. Check if `model_path` embeds internal `.nextn.` MTP layers (e.g. Qwen3.8-27B `blk.64.nextn.*`)
+        let has_builtin_mtp = std::fs::File::open(mp)
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = vec![0u8; 24 * 1024 * 1024];
+                let n = f.read(&mut buf)?;
+                buf.truncate(n);
+                Ok(buf.windows(7).any(|w| w == b".nextn."))
+            })
+            .unwrap_or(false);
+
+        if has_builtin_mtp {
+            eff.spec_type = Some("draft-mtp".to_string());
+            eff.draft_model = None;
+            eff.draft_max = 2;
+            strip_draft_sampling(&mut eff.extra_server_args);
+            info!("Auto-configured built-in draft-mtp (n_max=2) for {}", model_path);
+            return eff;
+        }
+
+        // 3. If user set an explicit `draft_model` in the SAME folder (e.g. small 0.5B draft GGUF), keep it;
+        //    otherwise clear foreign drafter settings so standard models load cleanly.
+        let same_dir_draft = eff
+            .draft_model
+            .as_ref()
+            .map(|d| Path::new(d).parent() == model_dir && Path::new(d).exists())
+            .unwrap_or(false);
+
+        if !same_dir_draft {
+            eff.draft_model = None;
+            let keep_ngram = eff
+                .spec_type
+                .as_deref()
+                .map(|s| s.starts_with("ngram-"))
+                .unwrap_or(false);
+            if !keep_ngram {
+                eff.spec_type = None;
+            }
+            strip_draft_sampling(&mut eff.extra_server_args);
+        }
+
+        eff
+    }
+
     /// Arguments for llama-server, built from the cluster config.
     /// If the Queen has multiple local GPUs (e.g. an iGPU `Vulkan0` + discrete `Vulkan1`) and the user
     /// did not specify `-dev` in `extra_server_args`, automatically pins `-dev` to the RPC devices +
     /// the Queen's best discrete GPU so `--tensor-split` never accidentally lands on an integrated GPU.
-    pub fn server_args(cfg: &ClusterConfig, model_path: &str, workers: &[String]) -> Vec<String> {
+    pub fn server_args(raw_cfg: &ClusterConfig, model_path: &str, workers: &[String]) -> Vec<String> {
+        let resolved_cfg = Self::resolve_speculative_for_model(raw_cfg, model_path);
+        let cfg = &resolved_cfg;
         let mut args: Vec<String> = vec![
             "-m".to_string(),
             Self::to_backend_path(cfg, model_path),
@@ -774,7 +910,8 @@ impl LlamaCppBackend {
             total_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
         }
 
-        if let Some(draft) = &cfg.draft_model {
+        let eff = Self::resolve_speculative_for_model(cfg, model_path);
+        if let Some(draft) = &eff.draft_model {
             total_bytes += std::fs::metadata(draft).map(|m| m.len()).unwrap_or(0);
         }
 
@@ -856,7 +993,10 @@ impl LlamaCppBackend {
         // for the in-place blk.64 MTP draft context, h_nextn buffer, multi-sequence recurrent state,
         // and desktop GUI headroom so Vulkan0 never spills into WDDM shared system RAM
         // (producing "35,65" on 16GB Queen + 8GB Worker).
-        let mtp_queen_headroom_mb = if cfg.spec_type.as_deref() == Some("draft-mtp") {
+        let mtp_queen_headroom_mb = if matches!(
+            cfg.spec_type.as_deref(),
+            Some("draft-mtp" | "draft-dflash" | "draft-dflash2")
+        ) {
             2450
         } else {
             0
@@ -940,10 +1080,11 @@ impl LlamaCppBackend {
         model_path: &str,
         ranked_workers: &[DiscoveredWorker],
     ) -> PlacementPlan {
-        let model_mb = Self::estimate_total_model_mb(cfg, model_path);
-        let (total_vram_mb, local_free_vram_mb, _) = Self::probe_local_vram_mb(cfg);
+        let eff = Self::resolve_speculative_for_model(cfg, model_path);
+        let model_mb = Self::estimate_total_model_mb(&eff, model_path);
+        let (total_vram_mb, local_free_vram_mb, _) = Self::probe_local_vram_mb(&eff);
         let effective_queen_vram_mb = total_vram_mb.max(local_free_vram_mb);
-        Self::plan_cluster_placement_with_vram(cfg, model_mb, effective_queen_vram_mb, ranked_workers)
+        Self::plan_cluster_placement_with_vram(&eff, model_mb, effective_queen_vram_mb, ranked_workers)
     }
 
     /// Pre-flight check: verify every RPC worker port accepts a TCP connection within 2 seconds.
@@ -1224,5 +1365,80 @@ Available devices:
         assert!(LlamaCppBackend::gpu_bandwidth_multiplier(Some("Intel(R) UHD Graphics 770")) < 0.5);
         assert!(LlamaCppBackend::gpu_bandwidth_multiplier(Some("AMD Radeon RX 9070 XT")) > 1.1);
         assert_eq!(LlamaCppBackend::gpu_bandwidth_multiplier(Some("NVIDIA GeForce RTX 5050 Laptop GPU")), 1.0);
+    }
+
+    #[test]
+    fn test_resolve_speculative_for_model_auto_detects_dflash_mtp_and_plain() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ilima_spec_test_{}", stamp));
+        let dflash_dir = root.join("muse");
+        let mtp_dir = root.join("qwen");
+        let plain_dir = root.join("plain");
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        let muse_model = dflash_dir.join("Muse-30B.gguf");
+        let muse_draft = dflash_dir.join("dflash-Muse-30B.gguf");
+        std::fs::write(&muse_model, b"GGUF-muse").unwrap();
+        std::fs::write(&muse_draft, b"GGUF-header-DFlash-2-meta").unwrap();
+
+        let qwen_model = mtp_dir.join("Qwen-27B.gguf");
+        std::fs::write(&qwen_model, b"GGUF-blk.64.nextn.weight").unwrap();
+
+        let plain_model = plain_dir.join("Plain-8B.gguf");
+        std::fs::write(&plain_model, b"GGUF-standard-layers").unwrap();
+
+        let mut cfg = ClusterConfig::default();
+        cfg.spec_type = Some("draft-mtp".to_string());
+        cfg.draft_model = Some(muse_draft.to_string_lossy().to_string());
+        cfg.cache_reuse = 256;
+        cfg.draft_device = Some("Vulkan0".to_string());
+
+        let muse_eff = LlamaCppBackend::resolve_speculative_for_model(
+            &cfg,
+            &muse_model.to_string_lossy(),
+        );
+        assert_eq!(muse_eff.spec_type.as_deref(), Some("draft-dflash2"));
+        assert_eq!(muse_eff.draft_max, 15);
+        assert_eq!(muse_eff.cache_reuse, 0);
+        assert!(muse_eff
+            .draft_model
+            .as_deref()
+            .unwrap()
+            .ends_with("dflash-Muse-30B.gguf"));
+        assert!(muse_eff
+            .extra_server_args
+            .iter()
+            .any(|a| a == "--spec-draft-sampling"));
+
+        let qwen_eff = LlamaCppBackend::resolve_speculative_for_model(
+            &muse_eff,
+            &qwen_model.to_string_lossy(),
+        );
+        assert_eq!(qwen_eff.spec_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(qwen_eff.draft_model, None);
+        assert_eq!(qwen_eff.draft_max, 2);
+        assert!(!qwen_eff
+            .extra_server_args
+            .iter()
+            .any(|a| a == "--spec-draft-sampling"));
+
+        let plain_eff = LlamaCppBackend::resolve_speculative_for_model(
+            &muse_eff,
+            &plain_model.to_string_lossy(),
+        );
+        assert_eq!(plain_eff.spec_type, None);
+        assert_eq!(plain_eff.draft_model, None);
+        assert!(!plain_eff
+            .extra_server_args
+            .iter()
+            .any(|a| a == "--spec-draft-sampling"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
