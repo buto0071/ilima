@@ -195,8 +195,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create a random PeerId
     let id_keys = libp2p::identity::Keypair::generate_ed25519();
-    let peer_id = PeerId::from(id_keys.public());
-    info!("Local peer id: {peer_id}");
+    let local_peer_id = PeerId::from(id_keys.public());
+    info!("Local peer id: {local_peer_id}");
 
     // Set up the transport
     let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
@@ -220,7 +220,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .boxed();
 
     // Set up the behaviour
-    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)?;
+    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)?;
 
     // Gossipsub configuration
     let message_id_fn = |message: &gossipsub::Message| {
@@ -253,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut swarm = libp2p::Swarm::new(
         transport,
         behaviour,
-        peer_id,
+        local_peer_id,
         libp2p::swarm::Config::with_tokio_executor(),
     );
 
@@ -305,14 +305,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     SwarmEvent::Behaviour(p2p::IlimaBehaviorEvent::Gossipsub(gossipsub::Event::Message {
-                        propagation_source: peer_id,
+                        propagation_source,
                         message_id: _id,
                         message,
                     })) => {
                         if let Ok(msg) = serde_json::from_slice::<message::Message>(&message.data) {
                             match msg {
                                 message::Message::NodeHeartbeat { rpc_port, mut capabilities } => {
-                                    let origin_peer = message.source.unwrap_or(peer_id);
+                                    let origin_peer = message.source.unwrap_or(propagation_source);
                                     if capabilities.rpc_port == 0 {
                                         capabilities.rpc_port = rpc_port;
                                     }
@@ -325,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         capabilities.cpu_usage_pct,
                                         capabilities.lan_ips
                                     );
-                                    if !is_worker && origin_peer != peer_id {
+                                    if !is_worker && origin_peer != local_peer_id {
                                         let host_label = if capabilities.hostname.is_empty() {
                                             origin_peer.to_string().chars().take(12).collect()
                                         } else {
