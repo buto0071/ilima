@@ -742,7 +742,8 @@ impl LlamaCppBackend {
 
             let mut candidate_ips: Vec<String> = Vec::new();
             for ip in &peer.capabilities.lan_ips {
-                if !local_set.contains(ip) && !candidate_ips.contains(ip) {
+                if !local_set.contains(ip) && !seen_ips.contains(ip) && !candidate_ips.contains(ip)
+                {
                     candidate_ips.push(ip.clone());
                 }
             }
@@ -751,7 +752,10 @@ impl LlamaCppBackend {
                 let parts: Vec<&str> = s.split('/').collect();
                 if parts.len() >= 3 && parts[1] == "ip4" {
                     let ip = parts[2].to_string();
-                    if !local_set.contains(&ip) && !candidate_ips.contains(&ip) {
+                    if !local_set.contains(&ip)
+                        && !seen_ips.contains(&ip)
+                        && !candidate_ips.contains(&ip)
+                    {
                         candidate_ips.push(ip);
                     }
                 }
@@ -769,6 +773,13 @@ impl LlamaCppBackend {
             }
 
             if let Some((best_endpoint, best_rtt)) = best_for_peer {
+                if best_endpoint
+                    .split(':')
+                    .next()
+                    .is_some_and(|ip| seen_ips.contains(ip))
+                {
+                    continue;
+                }
                 for ip in candidate_ips {
                     seen_ips.insert(ip);
                 }
@@ -965,7 +976,7 @@ impl LlamaCppBackend {
         if let Some(m) = meta {
             if m.block_count > 0 && m.head_count_kv > 0 {
                 // FP16 K+V bytes per token (key_length + value_length already spans K and V).
-                let kv_bytes_per_token = (m.block_count as u64)
+                let kv_bytes_per_token = (m.kv_layer_count() as u64)
                     * (m.head_count_kv as u64)
                     * ((m.key_length + m.value_length) as u64)
                     * 2;
@@ -1635,6 +1646,7 @@ Available devices:
             embedding_length: 2048,
             expert_count: 128,
             expert_used_count: 8,
+            full_attention_interval: 0,
         };
         // 22 GB MoE on 16 GB Queen + 8 GB Worker -> overflows usable VRAM, should set n_cpu_moe
         let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
@@ -1677,6 +1689,7 @@ Available devices:
             embedding_length: 5120,
             expert_count: 0,
             expert_used_count: 0,
+            full_attention_interval: 0,
         };
         let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
             &cfg,
@@ -1703,6 +1716,7 @@ Available devices:
             embedding_length: 2048,
             expert_count: 128,
             expert_used_count: 8,
+            full_attention_interval: 0,
         };
         let accurate = LlamaCppBackend::estimate_kv_and_compute_mb_for_model(&cfg, Some(&gqa));
         // 40 * 2 * 256 * 2 bytes/tok = 40960 B/tok -> 2560 MB @ 64k + 900 = 3460 MB vs flat 3332 MB
@@ -1711,5 +1725,78 @@ Available devices:
         let small_gqa = crate::gguf_meta::GgufMeta { block_count: 24, ..gqa };
         let small_acc = LlamaCppBackend::estimate_kv_and_compute_mb_for_model(&cfg, Some(&small_gqa));
         assert!(small_acc < flat);
+    }
+
+    #[test]
+    fn test_hybrid_qwen35_kv_sizing_and_clean_split() {
+        let mut cfg = ClusterConfig::default();
+        cfg.ctx_size = 65536;
+        cfg.spec_type = Some("draft-mtp".to_string());
+        let hybrid = crate::gguf_meta::GgufMeta {
+            architecture: "qwen35".to_string(),
+            block_count: 65,
+            head_count_kv: 4,
+            key_length: 256,
+            value_length: 256,
+            embedding_length: 5120,
+            expert_count: 0,
+            expert_used_count: 0,
+            full_attention_interval: 4,
+        };
+        // 16 KV layers * 4 heads * 512 * 2 B/tok = 65536 B/tok -> 4096 MB @ 64k + 900 = 4996 MB
+        let kv_mb = LlamaCppBackend::estimate_kv_and_compute_mb_for_model(&cfg, Some(&hybrid));
+        assert_eq!(kv_mb, 4996);
+
+        let workers = vec![DiscoveredWorker {
+            endpoint: "192.168.1.50:50052".to_string(),
+            rtt_ms: 1.3,
+            total_vram_mb: 8123,
+            available_vram_mb: 7070,
+            gpu_name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".to_string()),
+        }];
+
+        // At 64k ctx without draft-mtp headroom (or 32k ctx with draft-mtp), 2-node cluster fits cleanly.
+        let mut cfg_no_mtp = cfg.clone();
+        cfg_no_mtp.spec_type = None;
+        let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
+            &cfg_no_mtp,
+            16031,
+            16304,
+            &workers,
+            Some(&hybrid),
+        );
+        assert_eq!(plan.selected_workers.len(), 1);
+        assert!(plan.overflow_warning.is_none());
+        assert!(plan.tensor_split.is_some());
+        let parts: Vec<u64> = plan
+            .tensor_split
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.iter().sum::<u64>(), 100);
+
+        // At 32k ctx with draft-mtp, 2-node cluster also fits with zero overflow warning (~34,66).
+        let mut cfg_32k_mtp = cfg.clone();
+        cfg_32k_mtp.ctx_size = 32768;
+        let plan_32k = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
+            &cfg_32k_mtp,
+            16031,
+            16304,
+            &workers,
+            Some(&hybrid),
+        );
+        assert_eq!(plan_32k.selected_workers.len(), 1);
+        assert!(plan_32k.overflow_warning.is_none());
+        let parts_32k: Vec<u64> = plan_32k
+            .tensor_split
+            .unwrap()
+            .split(',')
+            .map(|s| s.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(parts_32k.len(), 2);
+        assert_eq!(parts_32k.iter().sum::<u64>(), 100);
+        assert!(parts_32k[0] >= 30 && parts_32k[0] <= 40);
     }
 }

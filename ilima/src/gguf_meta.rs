@@ -12,11 +12,23 @@ pub struct GgufMeta {
     pub embedding_length: u32,
     pub expert_count: u32,
     pub expert_used_count: u32,
+    pub full_attention_interval: u32,
 }
 
 impl GgufMeta {
     pub fn is_moe(&self) -> bool {
         self.expert_count > 1
+    }
+
+    /// Number of layers that hold a full attention KV cache.
+    /// Hybrid recurrent/attention models (e.g. Qwen3.5/3.8) store KV only every
+    /// `full_attention_interval` blocks.
+    pub fn kv_layer_count(&self) -> u32 {
+        if self.full_attention_interval > 1 {
+            (self.block_count / self.full_attention_interval).max(1)
+        } else {
+            self.block_count
+        }
     }
 }
 
@@ -204,6 +216,12 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
             } else {
                 skip_gguf_value(&mut r, vtype, 0)?;
             }
+        } else if key.ends_with(".full_attention_interval") {
+            if let Some(v) = read_uint_scalar(&mut r, vtype) {
+                meta.full_attention_interval = v;
+            } else {
+                skip_gguf_value(&mut r, vtype, 0)?;
+            }
         } else {
             skip_gguf_value(&mut r, vtype, 0)?;
         }
@@ -327,5 +345,25 @@ mod tests {
         assert_eq!(meta.expert_count, 128);
         assert_eq!(meta.expert_used_count, 8);
         assert!(meta.is_moe());
+    }
+
+    #[test]
+    fn test_read_gguf_meta_hybrid_full_attention_interval() {
+        let mut kv = Vec::new();
+        push_kv_str(&mut kv, "general.architecture", "qwen35");
+        push_kv_u32(&mut kv, "qwen35.block_count", 65);
+        push_kv_u32(&mut kv, "qwen35.attention.head_count_kv", 4);
+        push_kv_u32(&mut kv, "qwen35.attention.key_length", 256);
+        push_kv_u32(&mut kv, "qwen35.attention.value_length", 256);
+        push_kv_u32(&mut kv, "qwen35.full_attention_interval", 4);
+
+        let path = write_temp_gguf("hybrid", 6, &kv);
+        let meta = read_gguf_meta(&path.to_string_lossy()).expect("hybrid gguf meta");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(meta.architecture, "qwen35");
+        assert_eq!(meta.block_count, 65);
+        assert_eq!(meta.full_attention_interval, 4);
+        assert_eq!(meta.kv_layer_count(), 16);
     }
 }
