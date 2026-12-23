@@ -242,6 +242,11 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
                             .as_ref()
                             .map(|m| (m.is_moe(), m.block_count))
                             .unwrap_or((false, 0));
+                        // Under MoE auto-fit (`--fit on --load-mode none`), host-pinned PLE/expert
+                        // tables show up in Windows shared GPU memory and are expected, not WDDM spill.
+                        if is_moe && check_split.is_none() {
+                            return;
+                        }
                         if let Some(rec) = crate::split_profiles::compute_spill_recommendation(
                             &check_model_name,
                             &check_topo,

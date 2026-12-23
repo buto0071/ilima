@@ -123,7 +123,7 @@ pub fn compute_spill_recommendation(
                 let last_idx = parts.len() - 1;
                 let desired_delta: u64 = if queen_spill_mb >= 1000 { 6 } else { 4 };
                 let max_from_queen = parts[last_idx].saturating_sub(40);
-                let max_to_worker = 55u64.saturating_sub(parts[0]);
+                let max_to_worker = 40u64.saturating_sub(parts[0]);
                 let delta = desired_delta.min(max_from_queen).min(max_to_worker);
 
                 if delta > 0 {
