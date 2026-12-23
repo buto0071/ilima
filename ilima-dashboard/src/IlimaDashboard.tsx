@@ -39,6 +39,7 @@ export default function IlimaDashboard() {
   const [apiError, setApiError] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [optimizing, setOptimizing] = useState(false);
   const [copiedJoin, setCopiedJoin] = useState(false);
 
   const fetchAll = useCallback(async () => {
@@ -116,6 +117,16 @@ export default function IlimaDashboard() {
       await fetchAll();
     } finally {
       setReloading(false);
+    }
+  };
+
+  const handleOptimizeSplit = async () => {
+    setOptimizing(true);
+    try {
+      await fetch('/api/cluster/optimize', { method: 'POST' });
+      await fetchAll();
+    } finally {
+      setOptimizing(false);
     }
   };
 
@@ -367,6 +378,11 @@ export default function IlimaDashboard() {
                 <span className="text-slate-500 mr-1">Workers:</span>
                 <span className="font-mono">{status?.active_workers?.length ?? 0}</span>
               </span>
+              {status?.active_n_cpu_moe != null && status.active_n_cpu_moe > 0 && (
+                <span className="px-2.5 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-300 font-mono">
+                  CPU MoE: {status.active_n_cpu_moe}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -395,6 +411,53 @@ export default function IlimaDashboard() {
             </div>
           </div>
         </header>
+
+        {status?.overflow_warning && (
+          <div className="text-xs text-rose-200 bg-rose-500/10 border border-rose-500/30 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+            <span>
+              <strong className="text-rose-300 mr-1.5">VRAM Overflow:</strong>
+              {status.overflow_warning}
+            </span>
+          </div>
+        )}
+
+        {status?.split_recommendation && (
+          <div className="text-xs text-amber-100 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5">
+              <div>
+                <strong className="text-amber-300 mr-1.5">
+                  Coordinator WDDM spill detected ({status.split_recommendation.current_spill_mb} MB)
+                </strong>
+                <span className="text-amber-100/80">{status.split_recommendation.reason}</span>
+              </div>
+              <div className="text-[11px] text-amber-200/80 font-mono flex flex-wrap gap-3">
+                {status.split_recommendation.recommended_tensor_split && (
+                  <span>
+                    Split: {status.split_recommendation.current_tensor_split || 'auto'} →{' '}
+                    <strong className="text-amber-300">
+                      {status.split_recommendation.recommended_tensor_split}
+                    </strong>
+                  </span>
+                )}
+                {status.split_recommendation.recommended_n_cpu_moe != null && (
+                  <span>
+                    CPU MoE:{' '}
+                    <strong className="text-amber-300">
+                      {status.split_recommendation.recommended_n_cpu_moe}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            </div>
+            <button
+              onClick={handleOptimizeSplit}
+              disabled={optimizing}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 disabled:opacity-50 transition shrink-0"
+            >
+              {optimizing ? 'Applying…' : 'Apply Optimized Split'}
+            </button>
+          </div>
+        )}
 
         {/* KPI Strip */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">

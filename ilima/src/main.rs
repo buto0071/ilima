@@ -6,6 +6,8 @@ mod runtime_manager;
 mod message;
 mod backend;
 mod telemetry;
+mod gguf_meta;
+mod split_profiles;
 
 use clap::{Parser, Subcommand};
 use libp2p::{

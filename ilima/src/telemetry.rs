@@ -201,6 +201,29 @@ impl TelemetryStore {
         (tx, rx, max_rtt)
     }
 
+    /// Returns `(coordinator_total_vram_mb, coordinator_shared_spill_mb, first_worker_free_vram_mb)`
+    /// from the latest node samples.
+    pub fn latest_cluster_vram_snapshot(&self) -> (u64, u64, Option<u64>) {
+        let Ok(inner) = self.inner.lock() else {
+            return (0, 0, None);
+        };
+        let mut coord_total_mb = 0u64;
+        let mut coord_spill_mb = 0u64;
+        let mut worker_free_mb: Option<u64> = None;
+        for samples in inner.node_history.values() {
+            let Some(latest) = samples.back() else {
+                continue;
+            };
+            if latest.role == "Coordinator" {
+                coord_total_mb = latest.total_vram_mb;
+                coord_spill_mb = latest.shared_vram_mb;
+            } else if worker_free_mb.is_none() && latest.total_vram_mb > 0 {
+                worker_free_mb = Some(latest.total_vram_mb.saturating_sub(latest.used_vram_mb));
+            }
+        }
+        (coord_total_mb, coord_spill_mb, worker_free_mb)
+    }
+
     pub fn record_node_sample(&self, sample: NodeSample) {
         if let Ok(mut inner) = self.inner.lock() {
             let entry = inner
