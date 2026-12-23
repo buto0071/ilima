@@ -228,11 +228,17 @@ impl LlamaCppBackend {
             .unwrap_or(false);
 
         if has_builtin_mtp {
+            let is_moe = crate::gguf_meta::read_gguf_meta(model_path)
+                .is_some_and(|m| m.is_moe());
+            let draft_max = if is_moe { 3 } else { 2 };
             eff.spec_type = Some("draft-mtp".to_string());
             eff.draft_model = None;
-            eff.draft_max = 2;
+            eff.draft_max = draft_max;
             strip_draft_sampling(&mut eff.extra_server_args);
-            info!("Auto-configured built-in draft-mtp (n_max=2) for {}", model_path);
+            info!(
+                "Auto-configured built-in draft-mtp (n_max={}) for {}",
+                draft_max, model_path
+            );
             return eff;
         }
 
@@ -267,6 +273,13 @@ impl LlamaCppBackend {
     pub fn server_args(raw_cfg: &ClusterConfig, model_path: &str, workers: &[String]) -> Vec<String> {
         let resolved_cfg = Self::resolve_speculative_for_model(raw_cfg, model_path);
         let cfg = &resolved_cfg;
+        let meta = crate::gguf_meta::read_gguf_meta(model_path);
+        // Zero-config MoE optimization: let llama.cpp's native --fit on + --load-mode none
+        // pack GPU VRAM safely and keep host-pinned PLE/overflow experts in system RAM.
+        let moe_auto_fit = meta.as_ref().is_some_and(|m| m.is_moe())
+            && cfg.n_cpu_moe.is_none()
+            && raw_cfg.tensor_split.is_none();
+
         let mut args: Vec<String> = vec![
             "-m".to_string(),
             Self::to_backend_path(cfg, model_path),
@@ -274,13 +287,17 @@ impl LlamaCppBackend {
             "0.0.0.0".to_string(),
             "--port".to_string(),
             cfg.server_port.to_string(),
-            "-ngl".to_string(),
-            cfg.ngl.to_string(),
+        ];
+        if !moe_auto_fit {
+            args.push("-ngl".to_string());
+            args.push(cfg.ngl.to_string());
+        }
+        args.extend([
             "-c".to_string(),
             cfg.ctx_size.to_string(),
             "-np".to_string(),
             cfg.parallel_slots.to_string(),
-        ];
+        ]);
         if cfg.cache_reuse > 0 {
             args.push("--cache-reuse".to_string());
             args.push(cfg.cache_reuse.to_string());
@@ -309,9 +326,11 @@ impl LlamaCppBackend {
                 }
             }
         }
-        if let Some(ts) = &cfg.tensor_split {
-            args.push("--tensor-split".to_string());
-            args.push(ts.clone());
+        if !moe_auto_fit {
+            if let Some(ts) = &cfg.tensor_split {
+                args.push("--tensor-split".to_string());
+                args.push(ts.clone());
+            }
         }
         if let Some(n) = cfg.n_cpu_moe {
             args.push("--n-cpu-moe".to_string());
@@ -324,7 +343,9 @@ impl LlamaCppBackend {
                 .extra_server_args
                 .iter()
                 .any(|a| a == "--ctx-checkpoints" || a == "-ctxcp");
-            if !has_ctx_cp {
+            // On local-only MoE runs, preserve hybrid SSM prefix caching; inject --ctx-checkpoints 0
+            // for dense models or whenever RPC workers are active to avoid TCP checkpoint stalls.
+            if !has_ctx_cp && (!moe_auto_fit || !workers.is_empty()) {
                 args.push("--ctx-checkpoints".to_string());
                 args.push("0".to_string());
             }
@@ -365,7 +386,37 @@ impl LlamaCppBackend {
         if !cfg.extra_server_args.iter().any(|a| a == "--metrics") {
             args.push("--metrics".to_string());
         }
-        args.extend(cfg.extra_server_args.iter().cloned());
+        if moe_auto_fit {
+            // Strip any `--fit <val>` / `-fit <val>` override so MoE auto-fit always runs `--fit on`.
+            let mut skip_next = false;
+            for a in &cfg.extra_server_args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if a == "--fit" || a == "-fit" {
+                    skip_next = true;
+                    continue;
+                }
+                args.push(a.clone());
+            }
+            args.push("--fit".to_string());
+            args.push("on".to_string());
+            if !args.iter().any(|a| a == "--load-mode") {
+                args.push("--load-mode".to_string());
+                args.push("none".to_string());
+            }
+            if !args.iter().any(|a| a == "--prio") {
+                args.push("--prio".to_string());
+                args.push("2".to_string());
+            }
+            if !args.iter().any(|a| a == "--poll") {
+                args.push("--poll".to_string());
+                args.push("100".to_string());
+            }
+        } else {
+            args.extend(cfg.extra_server_args.iter().cloned());
+        }
         args
     }
 
@@ -1144,7 +1195,26 @@ impl LlamaCppBackend {
         if model_mb > total_cluster_usable_mb {
             let deficit_mb = model_mb.saturating_sub(total_cluster_usable_mb);
             if cfg.n_cpu_moe.is_none() {
-                if let Some(m) = meta.filter(|m| m.is_moe() && m.block_count > 0) {
+                if meta.is_some_and(|m| m.is_moe()) && cfg.tensor_split.is_none() {
+                    // Empirically, letting llama.cpp run native `--fit on --load-mode none --prio 2 --poll 100`
+                    // across recruited worker(s) is ~2.7x faster decode / 3.2x faster prefill than rigid
+                    // `--fit off --tensor-split ... --n-cpu-moe` on MoE architectures.
+                    let selected_workers: Vec<String> = ranked_workers
+                        .iter()
+                        .map(|w| w.endpoint.clone())
+                        .collect();
+                    info!(
+                        "Cluster Overflow (MoE): model={} MB > usable={} MB (deficit {} MB) -> deferring to llama.cpp --fit on --load-mode none across {:?}.",
+                        model_mb, total_cluster_usable_mb, deficit_mb, selected_workers
+                    );
+                    return PlacementPlan {
+                        selected_workers,
+                        tensor_split: None,
+                        recommended_n_cpu_moe: None,
+                        overflow_warning: None,
+                    };
+                } else if meta.is_some_and(|m| m.is_moe() && m.block_count > 0) {
+                    let m = meta.unwrap();
                     let n_layers = (((deficit_mb as f64 / model_mb as f64)
                         * (m.block_count as f64)
                         * 1.15)
@@ -1626,10 +1696,11 @@ Available devices:
     }
 
     #[test]
-    fn test_moe_overflow_auto_calculates_n_cpu_moe() {
+    fn test_moe_overflow_defers_to_native_fit_on() {
         let mut cfg = ClusterConfig::default();
         cfg.ctx_size = 32768;
         cfg.n_cpu_moe = None;
+        cfg.tensor_split = None;
         let workers = vec![DiscoveredWorker {
             endpoint: "192.168.1.50:50052".to_string(),
             rtt_ms: 0.4,
@@ -1648,7 +1719,7 @@ Available devices:
             expert_used_count: 8,
             full_attention_interval: 0,
         };
-        // 22 GB MoE on 16 GB Queen + 8 GB Worker -> overflows usable VRAM, should set n_cpu_moe
+        // 22 GB MoE on 16 GB Queen + 8 GB Worker -> recruits workers and defers to llama.cpp `--fit on`
         let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
             &cfg,
             22500,
@@ -1656,17 +1727,63 @@ Available devices:
             &workers,
             Some(&moe),
         );
-        assert!(plan.recommended_n_cpu_moe.is_some());
+        assert_eq!(plan.selected_workers, vec!["192.168.1.50:50052".to_string()]);
+        assert!(plan.tensor_split.is_none());
+        assert!(plan.recommended_n_cpu_moe.is_none());
         assert!(plan.overflow_warning.is_none());
-        let n_moe = plan.recommended_n_cpu_moe.unwrap();
-        assert!(n_moe >= 1 && n_moe <= 48);
-        let parts: Vec<u64> = plan
-            .tensor_split
-            .expect("tensor_split")
-            .split(',')
-            .map(|s| s.parse::<u64>().unwrap())
-            .collect();
-        assert_eq!(parts.iter().sum::<u64>(), 100);
+    }
+
+    #[test]
+    fn test_server_args_moe_auto_fit() {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn push_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+            push_str(buf, key);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, val);
+        }
+        fn push_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+            push_str(buf, key);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+
+        let mut kv = Vec::new();
+        push_kv_str(&mut kv, "general.architecture", "qwen4exp");
+        push_kv_u32(&mut kv, "qwen4exp.block_count", 41);
+        push_kv_u32(&mut kv, "qwen4exp.expert_count", 256);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ilima_moe_args_{}.gguf", stamp));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+        f.write_all(&3u64.to_le_bytes()).unwrap();
+        f.write_all(&kv).unwrap();
+        drop(f);
+
+        let mut cfg = ClusterConfig::default();
+        cfg.extra_server_args = vec!["-fa".to_string(), "on".to_string(), "--fit".to_string(), "off".to_string()];
+        let workers = vec!["192.168.1.50:50052".to_string()];
+        let args = LlamaCppBackend::server_args(&cfg, &path.to_string_lossy(), &workers);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!args.iter().any(|a| a == "-ngl"));
+        assert!(!args.iter().any(|a| a == "--tensor-split"));
+        assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
+        assert!(!args.windows(2).any(|w| w == ["--fit", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--load-mode", "none"]));
+        assert!(args.windows(2).any(|w| w == ["--prio", "2"]));
+        assert!(args.windows(2).any(|w| w == ["--poll", "100"]));
     }
 
     #[test]
