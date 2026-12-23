@@ -199,6 +199,7 @@ impl Scheduler {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SchedulerStats {
     pub total_peers: usize,

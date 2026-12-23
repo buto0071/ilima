@@ -24,7 +24,7 @@ Use this playbook when asked to build, configure, start, or verify Ilima on a us
   - `TCP 4001-4100`, `UDP 5353` — libp2p / mDNS peer discovery.
 - **Worker (`ilima worker --config ilima.json`):**
   - `TCP 50052` — `ggml-rpc-server` / `rpc-server` (configurable via `rpc_port`).
-- **Version invariant:** Coordinator and every Worker MUST run the exact same `llama.cpp` tag (`b12503`). `ilima` auto-downloads `b12503` Vulkan (Windows/Linux) or Metal (macOS) into `./runtime` if `llama_bin_dir` is missing.
+- **Version invariant:** Coordinator and every Worker MUST run the exact same `llama.cpp` tag (`b13578`). `ilima` auto-downloads `b13578` Vulkan (Windows/Linux) or Metal (macOS) into `./runtime` if `llama_bin_dir` is missing.
 
 ## Step 1: Check Prerequisites & Stop Stale Processes
 Verify tools and stop any leftover instances before building:
@@ -67,22 +67,12 @@ if (-not (Test-Path "ilima-dashboard/dist/index.html")) {
 ## Step 3: Create or Update `ilima.json` on the Coordinator
 1. Start from `ilima.example.json` to create `ilima.json` (if the user explicitly asked to configure a specific model, update `ilima.json` with that model; otherwise ask before overwriting an existing custom `ilima.json`).
 2. Resolve the `.gguf` model path:
-   - If the user provides a **directory path** instead of a `.gguf` file path, list the directory (`Get-ChildItem "<DIR>"`), ignore vision projectors (`mmproj-*.gguf`), standalone MTP heads (`mtp-*.gguf`), and non-initial shards (`*-00002-of-*.gguf`), and select the primary model `.gguf` file.
+   - If the user provides a **directory path** instead of a `.gguf` file path, list the directory (`Get-ChildItem "<DIR>"`), ignore vision projectors (`mmproj-*.gguf`), standalone drafters (`mtp-*.gguf`, `dflash-*.gguf`), and non-initial shards (`*-00002-of-*.gguf`), and select the primary model `.gguf` file.
    - Use forward slashes (`/`) in JSON paths (e.g. `"C:/Users/.../Qwen3.8-27B-Q4_K_M.gguf"`).
-   - Add the model's parent directory to `models_dirs` in `ilima.json`, and set `model_path` to the full path of the primary `.gguf` file so it auto-loads on startup (or leave `model_path: null` to start idle).
-3. Leave `"llama_bin_dir": "./runtime"` so `b12503` auto-downloads on first run, unless the user already has a `llama.cpp` `b12503` directory (then point `llama_bin_dir` there).
+   - Add the model's parent directory (or direct `.gguf` file path) to `models_dirs` in `ilima.json` (Ilima scans recursively up to depth 4), and set `model_path` to the full path of the primary `.gguf` file so it auto-loads on startup (or leave `model_path: null` to start idle).
+3. Leave `"llama_bin_dir": "./runtime"` so `b13578` auto-downloads on first run, unless the user already has a `llama.cpp` `b13578` directory (then point `llama_bin_dir` there).
 4. Leave `"workers": []`, `"tensor_split": null`, and `"local_vram_mb": 0` for automatic LAN discovery, VRAM probing, and split calculation.
-5. **Only if** the user's model has a built-in MTP head (such as `Qwen3.8-27B-Q4_K_M.gguf`), enable MTP in `ilima.json`:
-   ```json
-   "ctx_size": 64192,
-   "spec_type": "draft-mtp",
-   "draft_max": 2,
-   "draft_min": 0,
-   "reasoning_effort": "medium",
-   "parallel_slots": 1,
-   "extra_server_args": ["-fa", "on"]
-   ```
-   Do **not** enable `draft-mtp` on models that do not ship embedded `nextn` MTP tensors.
+5. **Speculative decoding is auto-detected per model** (`dflash-*.gguf` → `draft-dflash2`/`draft-dflash`, embedded `.nextn.` → `draft-mtp`, otherwise plain decoding). Leave global `spec_type` and `draft_model` as `null` unless overriding via `model_overrides`.
 
 ## Step 4: Open Firewall & Start the Coordinator (Windows)
 Ensure Windows Firewall allows inbound `TCP 3000` (HTTP API, `/join`, `/download/*`, `/runtime/*`), `TCP 4001-4100` (libp2p), and `UDP 5353` (mDNS) on `Private,Domain` so LAN workers can connect:
@@ -93,7 +83,7 @@ if (-not (Get-NetFirewallRule -DisplayName "Ilima Coordinator" -ErrorAction Sile
 }
 .\target\release\ilima.exe start --config ilima.json
 ```
-Wait for `Dashboard API listening on http://0.0.0.0:3000` in stdout. Note: first launch may take a minute while `./runtime` downloads `llama.cpp` `b12503` from GitHub.
+Wait for `Dashboard API listening on http://0.0.0.0:3000` in stdout. Note: first launch may take a minute while `./runtime` downloads `llama.cpp` `b13578` from GitHub.
 
 ## Step 5: Connect a Worker (Optional, for Multi-GPU Splitting)
 - **Pre-check on Coordinator before giving the `/join` command:** Confirm `.\target\release\ilima.exe` and (on MinGW builds) `.\target\release\libstdc++-6.dll`, `.\target\release\libgcc_s_seh-1.dll`, and `.\target\release\libwinpthread-1.dll` exist in `.\target\release\`.
@@ -101,7 +91,7 @@ Wait for `Dashboard API listening on http://0.0.0.0:3000` in stdout. Note: first
   ```powershell
   irm http://<COORDINATOR_LAN_IP>:3000/join | iex
   ```
-  - For NVIDIA workers, optionally extract the official `llama-b12503-bin-win-cuda-*` zip into the worker's `Downloads` folder first so `/join` selects CUDA automatically instead of Vulkan.
+  - For NVIDIA workers, optionally download the official `llama-b13578-bin-win-cuda-*` zip (and companion `cudart-llama-bin-win-cuda-*` zip) into the worker's `Downloads` folder first so `/join` detects/extracts CUDA automatically instead of falling back to Vulkan.
 - **Manual worker:** Copy `ilima.worker.example.json` to `ilima.json` on the worker and run:
   ```powershell
   .\target\release\ilima.exe worker --config ilima.json
@@ -134,6 +124,6 @@ Invoke-RestMethod -Method Post -Uri http://localhost:3000/v1/chat/completions -C
   1. Check if `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, and `libwinpthread-1.dll` are present in `.\target\release\` on the Coordinator (required when `ilima.exe` is built with MinGW `x86_64-pc-windows-gnu`). If missing, copy them from `Split-Path (Get-Command gcc).Source` into `.\target\release\` and re-run `irm http://<COORDINATOR_LAN_IP>:3000/join | iex` on the worker.
   2. Check Windows Firewall allows inbound `TCP 3000,4001-4100` and `UDP 5353` on the Coordinator and `TCP 50052,4001-4100` and `UDP 5353` on the Worker (`Private,Domain`).
   3. Confirm both machines are on the same physical LAN subnet (`192.168.x.x` or `10.x.x.x`), or set `"workers": ["<WORKER_LAN_IP>:50052"]` in the Coordinator's `ilima.json` and call `Invoke-RestMethod -Method Post -Uri http://localhost:3000/api/cluster/reload`.
-- **RPC protocol / crash on model load:** Verify both Coordinator and Worker run the exact same `llama.cpp` build (`b12503`).
+- **RPC protocol / crash on model load:** Verify both Coordinator and Worker run the exact same `llama.cpp` build (`b13578`).
 - **Slow prefill or decode over Ethernet:** Verify the link negotiated at `1000 Mbps` (Gigabit), not `100 Mbps` (`Get-NetAdapter | Select Name, LinkSpeed`), and prefer wired Ethernet over Wi-Fi.
 - **Worker fell back to CPU/iGPU:** Run `& .\runtime\llama-server.exe --list-devices` on the worker and confirm the discrete GPU appears (`CUDA0` or `Vulkan0`).

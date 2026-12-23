@@ -8,7 +8,7 @@ use futures::StreamExt;
 use crate::cluster_config::ClusterConfig;
 
 /// Pinned llama.cpp release tag used when auto-bootstrapping a fresh node.
-pub const PINNED_LLAMA_TAG: &str = "b12503";
+pub const PINNED_LLAMA_TAG: &str = "b13578";
 
 /// Returns all non-loopback IPv4 addresses assigned to active network interfaces on this host.
 /// Filters out loopback (`127.x.x.x`) and link-local (`169.254.x.x`) addresses.
@@ -87,6 +87,8 @@ pub fn ensure_runtime_dir(cfg: &mut ClusterConfig) -> bool {
         "./runtime/build/bin",
         "./bin",
         "./llama.cpp",
+        "../llama-b13578-bin-win-vulkan-x64",
+        "../llama-b13576-bin-win-vulkan-x64",
         "../llama-b12503-bin-win-vulkan-x64",
         "../llama-b12038-bin-win-vulkan-x64",
         "C:\\llama.cpp",
@@ -140,7 +142,10 @@ pub async fn ensure_runtime_ready(cfg: &mut ClusterConfig) {
         cfg.llama_bin_dir, url
     );
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default();
     match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(file) = std::fs::File::create(&zip_path) {

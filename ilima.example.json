@@ -3,6 +3,7 @@
   "use_wsl": false,
   "model_path": null,
   "models_dirs": ["models"],
+  "model_overrides": {},
   "workers": [],
   "rpc_port": 50052,
   "server_port": 8081,

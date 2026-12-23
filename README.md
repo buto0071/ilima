@@ -4,10 +4,11 @@
 
 ## What it does
 - **Heterogeneous layer-splitting via `llama.cpp` RPC:** Pool GPUs across different vendors and machines (e.g., AMD Vulkan desktop + NVIDIA CUDA laptop) over LAN.
-- **Automatic VRAM placement:** Probes local and remote free VRAM, keeps small models 100% local, and computes `--tensor-split` automatically (including `2,450 MB` extra Coordinator headroom when `--spec-type draft-mtp` is enabled).
-- **Zero-config runtime & LAN discovery:** Auto-downloads pinned `llama.cpp` `b12503` binaries into `./runtime` if missing, discovers workers via mDNS + `/24` LAN sweep, ranks links by live TCP RTT (preferring Gigabit Ethernet over Wi-Fi), and hot-recruits workers as they join.
+- **Automatic VRAM placement:** Probes local and remote free VRAM, keeps small models 100% local, and computes `--tensor-split` automatically (including `2,450 MB` extra Coordinator headroom when `draft-mtp` / `draft-dflash` / `draft-dflash2` is enabled).
+- **Per-model speculative decoding & overrides:** Auto-detects companion `dflash-*.gguf` drafters (`draft-dflash2` / `draft-dflash`), embedded `.nextn.` MTP layers (`draft-mtp`), or plain decoding when switching models — plus optional `model_overrides` in `ilima.json` and recursive `models_dirs` scanning (supporting both folders and direct `.gguf` paths).
+- **Zero-config runtime & LAN discovery:** Auto-downloads pinned `llama.cpp` `b13578` binaries into `./runtime` if missing, discovers workers via mDNS + `/24` LAN sweep, ranks links by live TCP RTT (preferring Gigabit Ethernet over Wi-Fi), and hot-recruits workers as they join.
 - **RPC prefill fix:** Automatically injects `--ctx-checkpoints 0` when speculative decoding (`spec_type`) is active so hybrid recurrent models do not stall during RPC prompt evaluation.
-- **OpenAI-compatible API + Web Dashboard:** Serves `/v1/models`, `/v1/chat/completions` (with automatic model switching), `/api/*`, a React control panel on port `3000`, and a one-liner Windows worker join endpoint (`GET /join`).
+- **OpenAI-compatible API + Web Dashboard:** Serves `/v1/models`, `/v1/chat/completions` (with automatic model switching), `/api/*`, a React control panel on port `3000`, and a hardened one-liner Windows worker join endpoint (`GET /join`).
 
 ## Architecture
 ```
@@ -42,8 +43,8 @@ Measured on **Desktop Coordinator (AMD Radeon RX 9070 XT 16 GB)** + **Laptop Wor
 - **Rust (stable)** toolchain (`cargo`).
 - **Node.js 20+** (optional — only needed to build the web dashboard).
 - **Wired Gigabit Ethernet** between Coordinator and Worker is strongly recommended (Wi-Fi and 100 Mbps links bottleneck RPC traffic).
-- **`llama.cpp` `b12503`:** Downloaded automatically into `./runtime` on first run (Vulkan on Windows/Linux, Metal on macOS). All nodes in a cluster **must** run the exact same `llama.cpp` build tag (`b12503`) so the RPC wire protocol matches.
-  - *Tip for NVIDIA workers:* For maximum worker speed, download the official `llama-b12503-bin-win-cuda-*` release from `ggml-org/llama.cpp` into your `Downloads` folder (or point `llama_bin_dir` at it). The Windows `/join` script detects it automatically; otherwise Vulkan `b12503` is synced from the Coordinator and works out of the box.
+- **`llama.cpp` `b13578`:** Downloaded automatically into `./runtime` on first run (Vulkan on Windows/Linux, Metal on macOS). All nodes in a cluster **must** run the exact same `llama.cpp` build tag (`b13578`) so the RPC wire protocol matches.
+  - *Tip for NVIDIA workers:* For maximum worker speed, download the official `llama-b13578-bin-win-cuda-*` release (and companion `cudart-llama-bin-win-cuda-*` zip) from `ggml-org/llama.cpp` into your `Downloads` folder (or point `llama_bin_dir` at it). The Windows `/join` script detects/extracts it automatically; otherwise Vulkan `b13578` is synced from the Coordinator and works out of the box.
 
 ### 1. Build on the Coordinator (main machine)
 ```powershell
@@ -61,19 +62,22 @@ cd ..
 Copy-Item ilima.example.json ilima.json
 New-Item -ItemType Directory -Force models | Out-Null
 ```
-Place one or more `.gguf` model files in `models/` (or add extra directories to `models_dirs` / set `model_path` in `ilima.json`).
+Place one or more `.gguf` model files in `models/` (or point `models_dirs` at a parent models folder or direct `.gguf` file paths — Ilima scans recursively up to 4 levels deep and skips `mmproj-*`, `mtp-*`, `dflash-*`, and non-first shards).
 
-**Optional — Built-in MTP (`Qwen3.8-27B-Q4_K_M` and other models with embedded `blk.64` MTP weights):**
-Set these fields in `ilima.json`:
+**Automatic Speculative Decoding & Per-Model Overrides:**
+You no longer need to hardcode a global `spec_type` or `draft_model` when switching between models — Ilima auto-detects the right mode on each load:
+- Folder contains `dflash-*.gguf` → enables `draft-dflash2` (or `draft-dflash`) with `n_max=15` and `cache_reuse=0`.
+- Model GGUF embeds `.nextn.` MTP layers (e.g., `Qwen3.8-27B`) → enables built-in `draft-mtp` with `n_max=2`.
+- Standard models → plain decoding (foreign drafter flags are cleared automatically).
+
+Use optional `model_overrides` in `ilima.json` (matched by longest case-insensitive substring against the model path or filename) to tweak settings per model:
 ```json
-"ctx_size": 64192,
-"spec_type": "draft-mtp",
-"draft_max": 2,
-"draft_min": 0,
-"reasoning_effort": "medium",
-"extra_server_args": ["-fa", "on"]
+"model_overrides": {
+  "Qwen3.8-27B": { "tensor_split": "38,62", "reasoning_effort": "medium" },
+  "Muse-Glimmer": { "tensor_split": "35,65", "reasoning_effort": "high" },
+  "Qwen4-35B": { "n_cpu_moe": 8 }
+}
 ```
-*(Leave `"spec_type": null` for standard models without a built-in MTP head.)*
 
 **Tip — Tuning `tensor_split` & Avoiding Windows WDDM VRAM Spill:**
 By default (`"tensor_split": null`), Ilima computes an automatic split (`"<worker_1>,...,<coordinator>"`, such as `"34,66"` or `"35,65"` on a 16 GB Coordinator + 8 GB Worker with `draft-mtp`). However, if background desktop applications (browsers, IDEs, multi-monitor DWM) are consuming extra VRAM on the Coordinator, pushing the Coordinator GPU past 100% Dedicated VRAM causes Windows WDDM to spill buffers into Shared GPU Memory (system RAM over PCIe), which can drop generation speed from `40+ tok/s` down to `8–22 tok/s`.
@@ -83,7 +87,7 @@ By default (`"tensor_split": null`), Ilima computes an automatic split (`"<worke
 ```powershell
 .\target\release\ilima.exe start --config ilima.json
 ```
-On first launch, if `./runtime/llama-server.exe` does not exist yet, Ilima automatically downloads and extracts `llama.cpp` `b12503` into `./runtime`. Open the dashboard at `http://localhost:3000`.
+On first launch, if `./runtime/llama-server.exe` does not exist yet, Ilima automatically downloads and extracts `llama.cpp` `b13578` into `./runtime`. Open the dashboard at `http://localhost:3000`.
 
 ### 4. Add a Worker machine
 **Option A — Windows one-liner (fastest):**
@@ -91,10 +95,10 @@ On the second Windows PC on the same LAN, open PowerShell and run (replace `<COO
 ```powershell
 irm http://<COORDINATOR_LAN_IP>:3000/join | iex
 ```
-This downloads `ilima.exe` and the matching `b12503` runtime from the Coordinator, adds Private/Domain Windows Firewall rules, starts the GPU `rpc-server` on port `50052`, and notifies the Coordinator to reload.
+This downloads `ilima.exe` and the matching `b13578` runtime from the Coordinator, adds Private/Domain Windows Firewall rules, starts the GPU `rpc-server` on port `50052`, and notifies the Coordinator to reload.
 
 **Option B — Manual worker setup (any OS):**
-Copy `ilima.worker.example.json` to `ilima.json` on the worker, ensure `llama.cpp` `b12503` is in `./runtime` (or set `llama_bin_dir`), and run:
+Copy `ilima.worker.example.json` to `ilima.json` on the worker, ensure `llama.cpp` `b13578` is in `./runtime` (or set `llama_bin_dir`), and run:
 ```powershell
 .\target\release\ilima.exe worker --config ilima.json
 ```
