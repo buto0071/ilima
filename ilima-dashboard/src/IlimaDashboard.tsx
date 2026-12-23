@@ -17,6 +17,7 @@ import type {
   TelemetryResponse,
 } from './types';
 import { TimeSeriesChart } from './components/TimeSeriesChart';
+import { StackedAreaChart } from './components/StackedAreaChart';
 import { NodeTelemetryCard } from './components/NodeTelemetryCard';
 
 const fmtTime = (tsMs: number) =>
@@ -138,9 +139,68 @@ export default function IlimaDashboard() {
   const requests = useMemo(() => telemetry?.requests ?? [], [telemetry]);
   const summary = telemetry?.summary;
   const live = telemetry?.live;
-  const nodes = telemetry?.nodes ?? [];
+  const nodes = useMemo(() => telemetry?.nodes ?? [], [telemetry]);
   const latestReq = requests.length > 0 ? requests[requests.length - 1] : null;
   const reqLabels = requests.map((r) => fmtTime(r.ts_ms));
+
+  // Align all connected machines onto shared 5s buckets for the stacked cluster VRAM area chart
+  const clusterVramChart = useMemo(() => {
+    const BUCKET_MS = 5000;
+    const MAX_BUCKETS = 120; // last ~10 minutes
+    const palette = [
+      { color: '#38bdf8', fillColor: 'rgba(56, 189, 248, 0.35)' }, // Coordinator (Blue)
+      { color: '#f43f5e', fillColor: 'rgba(244, 63, 94, 0.38)' },  // Worker 1 (Red/Rose)
+      { color: '#34d399', fillColor: 'rgba(52, 211, 153, 0.35)' }, // Worker 2 (Emerald)
+      { color: '#fbbf24', fillColor: 'rgba(251, 191, 36, 0.35)' }, // Worker 3 (Amber)
+      { color: '#a78bfa', fillColor: 'rgba(167, 139, 250, 0.35)' }, // Worker 4+ (Violet)
+    ];
+
+    const bucketSet = new Set<number>();
+    for (const node of nodes) {
+      for (const s of node.history) {
+        bucketSet.add(Math.floor(s.ts_ms / BUCKET_MS) * BUCKET_MS);
+      }
+    }
+    const buckets = Array.from(bucketSet)
+      .sort((a, b) => a - b)
+      .slice(-MAX_BUCKETS);
+
+    const series = nodes.map((node, idx) => {
+      const style =
+        node.latest.role === 'Coordinator'
+          ? palette[0]
+          : palette[1 + (idx % (palette.length - 1))];
+      const byBucket = new Map<number, number>();
+      for (const s of node.history) {
+        const b = Math.floor(s.ts_ms / BUCKET_MS) * BUCKET_MS;
+        byBucket.set(b, s.used_vram_mb / 1024);
+      }
+      let lastVal = 0;
+      const values = buckets.map((b) => {
+        if (byBucket.has(b)) {
+          lastVal = byBucket.get(b) ?? 0;
+        }
+        return lastVal;
+      });
+      const label = `${node.latest.hostname || node.node_id} (${node.latest.role})`;
+      return {
+        key: node.node_id,
+        label,
+        color: style.color,
+        fillColor: style.fillColor,
+        values,
+      };
+    });
+
+    const totalCapacityGb =
+      nodes.reduce((acc, n) => acc + (n.latest.total_vram_mb || 0), 0) / 1024;
+
+    return {
+      labels: buckets.map((b) => fmtTime(b)),
+      series,
+      totalCapacityGb,
+    };
+  }, [nodes]);
 
   const activeSlot = slots.find((s) => s.is_processing) ?? slots[0];
   const slotBusy = Boolean(activeSlot?.is_processing);
@@ -381,15 +441,15 @@ export default function IlimaDashboard() {
           </div>
         </section>
 
-        {/* Token Speed & Volume Charts */}
+        {/* Split Token Speed & Volume Charts (2x2 so short prompts don't flatten under large completions) */}
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <TimeSeriesChart
-            title="Token Speed Over Time"
-            subtitle="Decode and prompt evaluation throughput per request"
+            title="Decode Speed Over Time"
+            subtitle="Generation throughput per request (tok/s)"
             labels={reqLabels}
             unit=" t/s"
-            height={210}
-            emptyMessage="Send a request via OpenCode or llama.cpp UI to plot speeds."
+            height={190}
+            emptyMessage="Send a request via OpenCode or llama.cpp UI to plot decode speed."
             series={[
               {
                 key: 'decode',
@@ -397,6 +457,17 @@ export default function IlimaDashboard() {
                 color: '#34d399',
                 values: requests.map((r) => r.decode_tok_s),
               },
+            ]}
+          />
+
+          <TimeSeriesChart
+            title="Prompt Prefill Speed Over Time"
+            subtitle="Prompt ingestion throughput per request (tok/s)"
+            labels={reqLabels}
+            unit=" t/s"
+            height={190}
+            emptyMessage="Send a request via OpenCode or llama.cpp UI to plot prefill speed."
+            series={[
               {
                 key: 'prefill',
                 label: 'Prefill tok/s',
@@ -407,11 +478,11 @@ export default function IlimaDashboard() {
           />
 
           <TimeSeriesChart
-            title="Token Volume Over Time"
-            subtitle="Prompt and completion tokens per request"
+            title="Prompt Tokens Over Time"
+            subtitle="Input tokens per request (independent Y-axis scale)"
             labels={reqLabels}
-            height={210}
-            emptyMessage="No token counts recorded yet."
+            height={190}
+            emptyMessage="No prompt token counts recorded yet."
             series={[
               {
                 key: 'prompt',
@@ -419,6 +490,16 @@ export default function IlimaDashboard() {
                 color: '#a78bfa',
                 values: requests.map((r) => r.prompt_tokens),
               },
+            ]}
+          />
+
+          <TimeSeriesChart
+            title="Completion Tokens Over Time"
+            subtitle="Generated output tokens per request"
+            labels={reqLabels}
+            height={190}
+            emptyMessage="No completion token counts recorded yet."
+            series={[
               {
                 key: 'completion',
                 label: 'Completion tokens',
@@ -426,6 +507,26 @@ export default function IlimaDashboard() {
                 values: requests.map((r) => r.completion_tokens),
               },
             ]}
+          />
+        </section>
+
+        {/* Combined Cluster VRAM Stacked Area Chart */}
+        <section className="flex flex-col gap-3">
+          <StackedAreaChart
+            title="Combined Cluster VRAM Over Time"
+            subtitle="Stacked dedicated VRAM allocation across Coordinator and connected Worker GPU(s)"
+            labels={clusterVramChart.labels}
+            series={clusterVramChart.series}
+            unit=" GB"
+            height={220}
+            capacityLine={
+              clusterVramChart.totalCapacityGb > 0
+                ? {
+                    value: clusterVramChart.totalCapacityGb,
+                    label: 'Combined Capacity',
+                  }
+                : undefined
+            }
           />
         </section>
 
