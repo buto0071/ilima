@@ -1,3 +1,13 @@
+export interface SplitRecommendation {
+  model: string;
+  topology_key: string;
+  reason: string;
+  current_spill_mb: number;
+  current_tensor_split: string | null;
+  recommended_tensor_split: string | null;
+  recommended_n_cpu_moe: number | null;
+}
+
 export interface ClusterStatus {
   node_id: string;
   role: string;
@@ -8,6 +18,9 @@ export interface ClusterStatus {
   active_workers: string[];
   active_tensor_split: string | null;
   active_spec_type: string | null;
+  active_n_cpu_moe?: number | null;
+  overflow_warning?: string | null;
+  split_recommendation?: SplitRecommendation | null;
   model_status: 'Offline' | 'Loading' | 'Active' | { Error: string };
 }
 

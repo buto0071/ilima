@@ -24,6 +24,12 @@ pub struct AppState {
     pub inference_queue: Arc<tokio::sync::Mutex<()>>,
     /// Serializes model loading so concurrent triggers (startup, watcher, API, OpenAI auto-switch) never race.
     pub load_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Verified clean `(model, topology)` split profiles persisted across restarts.
+    pub split_profiles: Arc<crate::split_profiles::SplitProfileStore>,
+    /// Pending post-load split optimization suggestion surfaced to the dashboard.
+    pub split_recommendation: Arc<Mutex<Option<crate::split_profiles::SplitRecommendation>>>,
+    /// Non-fatal overflow warning when a dense model exceeds combined usable cluster VRAM.
+    pub overflow_warning: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize)]
@@ -42,6 +48,7 @@ pub struct ServerConfig {
     pub worker_details: Vec<crate::scheduler::DiscoveredWorker>,
     pub tensor_split: Option<String>,
     pub spec_type: Option<String>,
+    pub n_cpu_moe: Option<u32>,
 }
 
 /// Stop any running llama-server, autonomously discover & rank N-node workers,
@@ -62,17 +69,25 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
     }
 
     *state.model_status.lock().unwrap() = ModelStatus::Loading;
+    *state.split_recommendation.lock().unwrap() = None;
+    *state.overflow_warning.lock().unwrap() = None;
 
-    // 1. Stop the old server FIRST so its VRAM is freed before we probe local free VRAM!
+    // 1. Stop the old server FIRST so its VRAM is freed before we probe local & worker free VRAM!
+    let mut stopped_existing = false;
     {
         let mut guard = state.server_process.lock().unwrap();
         if let Some(mut child) = guard.take() {
             println!("Stopping current llama-server...");
             let _ = child.kill();
             let _ = child.wait();
+            stopped_existing = true;
         }
     }
     LlamaCppBackend::kill_stale_servers(&cfg);
+    if stopped_existing {
+        println!("Waiting 1.0s for GPU & RPC worker VRAM to settle...");
+        tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+    }
 
     // Periodically prune stale Gossipsub peers while refreshing cluster placement
     state.scheduler.lock().unwrap().cleanup_stale_peers();
@@ -89,7 +104,11 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
         LlamaCppBackend::discover_and_rank_workers(&cfg, &peers_snapshot, &local_ips).await;
 
     // 3. Compute N-node greedy placement plan (recruits 0..K-1 workers + normalized tensor_split)
+    let user_pinned_split = cfg.tensor_split.is_some();
+    let user_pinned_moe = cfg.n_cpu_moe.is_some();
     let plan = LlamaCppBackend::plan_cluster_placement(&cfg, &model_path, &ranked_workers);
+    *state.overflow_warning.lock().unwrap() = plan.overflow_warning.clone();
+
     let workers = plan.selected_workers;
     let worker_details: Vec<crate::scheduler::DiscoveredWorker> = ranked_workers
         .into_iter()
@@ -97,8 +116,45 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
         .collect();
     if workers.is_empty() {
         cfg.tensor_split = None;
-    } else if cfg.tensor_split.is_none() {
+    } else if !user_pinned_split {
         cfg.tensor_split = plan.tensor_split;
+    }
+    if !user_pinned_moe {
+        cfg.n_cpu_moe = plan.recommended_n_cpu_moe;
+    }
+
+    // Apply a verified clean split profile for this (model, topology) if user did not hardcode split
+    let model_filename = std::path::Path::new(&model_path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let (local_total_vram_mb, _, _) = LlamaCppBackend::probe_local_vram_mb(&cfg);
+    let worker_totals_mb: Vec<u64> = worker_details.iter().map(|w| w.total_vram_mb).collect();
+    let topo_key = crate::split_profiles::topology_key(local_total_vram_mb, &worker_totals_mb);
+    if !user_pinned_split && !workers.is_empty() {
+        if let Some(profile) = state.split_profiles.get(&model_filename, &topo_key) {
+            let expected_parts = workers.len() + 1;
+            let actual_parts = profile
+                .tensor_split
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .count();
+            if profile.verified_spill_mb <= 150 && actual_parts == expected_parts {
+                println!(
+                    "Applying verified split profile for {} [{}]: --tensor-split {} (n_cpu_moe={:?}, prev spill={} MB)",
+                    model_filename,
+                    topo_key,
+                    profile.tensor_split,
+                    profile.n_cpu_moe,
+                    profile.verified_spill_mb
+                );
+                cfg.tensor_split = Some(profile.tensor_split);
+                if !user_pinned_moe && profile.n_cpu_moe.is_some() {
+                    cfg.n_cpu_moe = profile.n_cpu_moe;
+                }
+            }
+        }
     }
 
     // 4. Pre-flight check: verify every selected RPC worker is reachable
@@ -111,17 +167,20 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
     }
 
     let resolved_spec = LlamaCppBackend::resolve_speculative_for_model(&cfg, &model_path).spec_type;
+    let active_tensor_split = cfg.tensor_split.clone();
+    let active_n_cpu_moe = cfg.n_cpu_moe;
     *state.current_config.lock().unwrap() = Some(ServerConfig {
         model_path: model_path.clone(),
         workers: workers.clone(),
         worker_details,
-        tensor_split: cfg.tensor_split.clone(),
+        tensor_split: active_tensor_split.clone(),
         spec_type: resolved_spec,
+        n_cpu_moe: active_n_cpu_moe,
     });
 
     println!(
-        "Starting llama-server for {} with workers {:?} and tensor_split {:?}",
-        model_path, workers, cfg.tensor_split
+        "Starting llama-server for {} with workers {:?}, tensor_split {:?}, n_cpu_moe {:?}",
+        model_path, workers, cfg.tensor_split, cfg.n_cpu_moe
     );
     match LlamaCppBackend::start_server(&cfg, &model_path, &workers) {
         Ok(child) => {
@@ -136,6 +195,71 @@ async fn load_model_and_wait(state: AppState, model_path: String) {
             if ok {
                 println!("Model {} loaded and ready.", model_path);
                 *status = ModelStatus::Active;
+                drop(status);
+
+                // Post-load settle check (10s): lets the 5s hardware sampler observe steady-state
+                // WDDM shared spill and either save a verified clean profile or surface a 1-click recommendation.
+                let check_state = state.clone();
+                let check_model_path = model_path.clone();
+                let check_model_name = model_filename;
+                let check_topo = topo_key;
+                let check_split = active_tensor_split;
+                let check_moe = active_n_cpu_moe;
+                tokio::spawn(async move {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+                    let still_same_active = {
+                        let st = check_state.model_status.lock().unwrap().clone();
+                        let cur = check_state.current_config.lock().unwrap().clone();
+                        st == ModelStatus::Active
+                            && cur.as_ref().map(|c| c.model_path.as_str())
+                                == Some(check_model_path.as_str())
+                    };
+                    if !still_same_active {
+                        return;
+                    }
+                    let (_, coord_spill_mb, worker_free_mb) =
+                        check_state.telemetry.latest_cluster_vram_snapshot();
+                    if coord_spill_mb <= 150 {
+                        if let Some(ts) = check_split {
+                            check_state.split_profiles.upsert(
+                                &check_model_name,
+                                &check_topo,
+                                crate::split_profiles::SplitProfile {
+                                    tensor_split: ts.clone(),
+                                    n_cpu_moe: check_moe,
+                                    verified_spill_mb: coord_spill_mb,
+                                    updated_ts_ms: telemetry::now_ms(),
+                                },
+                            );
+                            println!(
+                                "Post-load check clean for {} [{}]: spill={} MB -> saved split profile {} (n_cpu_moe={:?}).",
+                                check_model_name, check_topo, coord_spill_mb, ts, check_moe
+                            );
+                        }
+                    } else if coord_spill_mb > 200 {
+                        let meta = crate::gguf_meta::read_gguf_meta(&check_model_path);
+                        let (is_moe, block_count) = meta
+                            .as_ref()
+                            .map(|m| (m.is_moe(), m.block_count))
+                            .unwrap_or((false, 0));
+                        if let Some(rec) = crate::split_profiles::compute_spill_recommendation(
+                            &check_model_name,
+                            &check_topo,
+                            check_split.as_deref(),
+                            check_moe,
+                            is_moe,
+                            block_count,
+                            coord_spill_mb,
+                            worker_free_mb,
+                        ) {
+                            println!(
+                                "Post-load spill check recommendation for {}: {}",
+                                check_model_name, rec.reason
+                            );
+                            *check_state.split_recommendation.lock().unwrap() = Some(rec);
+                        }
+                    }
+                });
             } else {
                 *status = ModelStatus::Error(
                     "llama-server exited or failed to become healthy. Check console logs for details."
@@ -164,6 +288,11 @@ pub async fn start_server(
         telemetry,
         inference_queue: Arc::new(tokio::sync::Mutex::new(())),
         load_lock: Arc::new(tokio::sync::Mutex::new(())),
+        split_profiles: Arc::new(crate::split_profiles::SplitProfileStore::new(
+            std::path::PathBuf::from(".ilima/split_profiles.json"),
+        )),
+        split_recommendation: Arc::new(Mutex::new(None)),
+        overflow_warning: Arc::new(Mutex::new(None)),
     };
 
     // Auto-load the model from the config file (loaded ONCE, kept in memory)
@@ -421,6 +550,7 @@ pub async fn start_server(
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/api/cluster", get(get_cluster))
         .route("/api/cluster/reload", post(reload_cluster_handler))
+        .route("/api/cluster/optimize", post(optimize_cluster_split))
         .route("/api/telemetry", get(get_telemetry))
         .route("/api/telemetry/clear", post(clear_telemetry))
         .route("/api/slots", get(proxy_slots))
@@ -515,8 +645,11 @@ async fn get_status(State(state): State<AppState>) -> Json<Value> {
     let active_model = current_config.as_ref().map(|c| c.model_path.clone());
     let active_workers = current_config.as_ref().map(|c| c.workers.clone()).unwrap_or_default();
     let active_spec_type = current_config.as_ref().and_then(|c| c.spec_type.clone());
+    let active_n_cpu_moe = current_config.as_ref().and_then(|c| c.n_cpu_moe);
     let active_tensor_split = current_config.and_then(|c| c.tensor_split);
     let model_status = state.model_status.lock().unwrap().clone();
+    let overflow_warning = state.overflow_warning.lock().unwrap().clone();
+    let split_recommendation = state.split_recommendation.lock().unwrap().clone();
     
     // Normalize path to just filename for UI
     let active_model_name = active_model.map(|path| {
@@ -537,8 +670,62 @@ async fn get_status(State(state): State<AppState>) -> Json<Value> {
         "active_workers": active_workers,
         "active_tensor_split": active_tensor_split,
         "active_spec_type": active_spec_type,
+        "active_n_cpu_moe": active_n_cpu_moe,
+        "overflow_warning": overflow_warning,
+        "split_recommendation": split_recommendation,
         "model_status": model_status
     }))
+}
+
+async fn optimize_cluster_split(
+    State(state): State<AppState>,
+) -> (axum::http::StatusCode, Json<Value>) {
+    let rec = state.split_recommendation.lock().unwrap().clone();
+    let current = state.current_config.lock().unwrap().clone();
+    let (Some(rec), Some(current)) = (rec, current) else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No pending split optimization recommendation." })),
+        );
+    };
+
+    if matches!(*state.model_status.lock().unwrap(), ModelStatus::Loading)
+        || state.load_lock.try_lock().is_err()
+    {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(json!({ "error": "A model load is already in progress." })),
+        );
+    }
+
+    if let Some(ts) = rec.recommended_tensor_split.clone() {
+        state.split_profiles.upsert(
+            &rec.model,
+            &rec.topology_key,
+            crate::split_profiles::SplitProfile {
+                tensor_split: ts,
+                n_cpu_moe: rec.recommended_n_cpu_moe,
+                verified_spill_mb: 0,
+                updated_ts_ms: telemetry::now_ms(),
+            },
+        );
+    }
+    *state.split_recommendation.lock().unwrap() = None;
+
+    let model_path = current.model_path.clone();
+    let load_state = state.clone();
+    tokio::spawn(async move {
+        load_model_and_wait(load_state, model_path).await;
+    });
+
+    (
+        axum::http::StatusCode::OK,
+        Json(json!({
+            "status": "optimizing",
+            "tensor_split": rec.recommended_tensor_split,
+            "n_cpu_moe": rec.recommended_n_cpu_moe
+        })),
+    )
 }
 
 async fn list_peers(State(state): State<AppState>) -> Json<Value> {

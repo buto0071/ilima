@@ -15,6 +15,10 @@ pub struct PlacementPlan {
     pub selected_workers: Vec<String>,
     /// Value for `--tensor-split` matching `[worker_1, ..., worker_{k-1}, queen]`.
     pub tensor_split: Option<String>,
+    /// Recommended `--n-cpu-moe` layer count when an MoE model overflows combined cluster VRAM.
+    pub recommended_n_cpu_moe: Option<u32>,
+    /// Human-readable warning when a dense model overflows combined cluster VRAM.
+    pub overflow_warning: Option<String>,
 }
 
 pub struct LlamaCppBackend;
@@ -771,12 +775,38 @@ impl LlamaCppBackend {
                 if let Some(ip_only) = best_endpoint.split(':').next() {
                     seen_ips.insert(ip_only.to_string());
                 }
+                // Actively probe live free VRAM on the RPC endpoint instead of trusting
+                // a potentially stale Gossipsub heartbeat from before the previous model exited.
+                let probed = {
+                    let cfg_clone = cfg.clone();
+                    let ep_clone = best_endpoint.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Self::probe_rpc_worker_vram_mb(&cfg_clone, &ep_clone)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                let (total_vram_mb, available_vram_mb, gpu_name) = match probed {
+                    Some((pt, pf, pg)) if pt > 0 => {
+                        info!(
+                            "Live RPC VRAM probe for {}: {} / {} MB free (RTT {:.2} ms)",
+                            best_endpoint, pf, pt, best_rtt
+                        );
+                        (pt, pf, pg.or_else(|| peer.capabilities.gpu_name.clone()))
+                    }
+                    _ => (
+                        peer.capabilities.total_vram_mb,
+                        peer.capabilities.available_vram_mb,
+                        peer.capabilities.gpu_name.clone(),
+                    ),
+                };
                 discovered.push(DiscoveredWorker {
                     endpoint: best_endpoint,
                     rtt_ms: best_rtt,
-                    total_vram_mb: peer.capabilities.total_vram_mb,
-                    available_vram_mb: peer.capabilities.available_vram_mb,
-                    gpu_name: peer.capabilities.gpu_name.clone(),
+                    total_vram_mb,
+                    available_vram_mb,
+                    gpu_name,
                 });
             }
         }
@@ -926,21 +956,61 @@ impl LlamaCppBackend {
         ((cfg.ctx_size as u64) * 38) / 1024 + 900
     }
 
+    /// Architecture-aware KV cache + compute buffer estimate using GGUF metadata when available.
+    /// Falls back to `estimate_kv_and_compute_mb` if `meta` is missing or incomplete.
+    pub fn estimate_kv_and_compute_mb_for_model(
+        cfg: &ClusterConfig,
+        meta: Option<&crate::gguf_meta::GgufMeta>,
+    ) -> u64 {
+        if let Some(m) = meta {
+            if m.block_count > 0 && m.head_count_kv > 0 {
+                // FP16 K+V bytes per token (key_length + value_length already spans K and V).
+                let kv_bytes_per_token = (m.block_count as u64)
+                    * (m.head_count_kv as u64)
+                    * ((m.key_length + m.value_length) as u64)
+                    * 2;
+                let kv_mb = (kv_bytes_per_token * (cfg.ctx_size as u64)) / (1024 * 1024);
+                return kv_mb + 900;
+            }
+        }
+        Self::estimate_kv_and_compute_mb(cfg)
+    }
+
     /// Core N-Node Greedy Placement & Split Planner (pure function for easy unit testing).
-    ///
-    /// - Always checks if the model + KV cache fits in Queen's free VRAM (`<= 92%`) first; if so, recruits **0 workers**.
-    /// - If user hardcoded `tensor_split` (e.g. `"35,65"`), recruits at most `split_parts - 1` workers so the Queen is never starved.
-    /// - Otherwise, packs the Queen's local high-bandwidth GPU first, then greedily recruits
-    ///   only the minimum subset of ranked workers ($1 \dots K-1$) required to hold the overflow,
-    ///   reserving KV/compute buffer headroom on each worker so workers never OOM.
-    /// - Emits `--tensor-split w_1,w_2,...,w_{k-1},queen` normalized to sum to 100.
     pub fn plan_cluster_placement_with_vram(
         cfg: &ClusterConfig,
         model_mb: u64,
         local_free_vram_mb: u64,
         ranked_workers: &[DiscoveredWorker],
     ) -> PlacementPlan {
-        let kv_and_compute_mb = Self::estimate_kv_and_compute_mb(cfg);
+        Self::plan_cluster_placement_with_vram_and_meta(
+            cfg,
+            model_mb,
+            local_free_vram_mb,
+            ranked_workers,
+            None,
+        )
+    }
+
+    /// Core N-Node Greedy Placement & Split Planner with optional GGUF architecture metadata.
+    ///
+    /// - Always checks if the model + KV cache fits in Queen's free VRAM (`<= 92%`) first; if so, recruits **0 workers**.
+    /// - If user hardcoded `tensor_split` (e.g. `"35,65"`), recruits at most `split_parts - 1` workers so the Queen is never starved.
+    /// - If the model exceeds total combined usable cluster VRAM:
+    ///   - For MoE models (when `cfg.n_cpu_moe` is unset), computes the minimum `--n-cpu-moe` layers to offload.
+    ///   - For dense models, populates `overflow_warning` with the estimated VRAM deficit.
+    /// - Otherwise, packs the Queen's local high-bandwidth GPU first, then greedily recruits
+    ///   only the minimum subset of ranked workers ($1 \dots K-1$) required to hold the overflow,
+    ///   reserving KV/compute buffer headroom on each worker so workers never OOM.
+    /// - Emits `--tensor-split w_1,w_2,...,w_{k-1},queen` normalized to sum to 100.
+    pub fn plan_cluster_placement_with_vram_and_meta(
+        cfg: &ClusterConfig,
+        model_mb: u64,
+        local_free_vram_mb: u64,
+        ranked_workers: &[DiscoveredWorker],
+        meta: Option<&crate::gguf_meta::GgufMeta>,
+    ) -> PlacementPlan {
+        let kv_and_compute_mb = Self::estimate_kv_and_compute_mb_for_model(cfg, meta);
         let total_required_mb = model_mb.saturating_add(kv_and_compute_mb);
 
         // 1. Check if 100% of model + KV cache fits inside Queen's local GPU VRAM (even if tensor_split was set)
@@ -956,13 +1026,40 @@ impl LlamaCppBackend {
             return PlacementPlan {
                 selected_workers: Vec::new(),
                 tensor_split: None,
+                recommended_n_cpu_moe: None,
+                overflow_warning: None,
             };
         }
 
         if ranked_workers.is_empty() {
+            let mut recommended_n_cpu_moe = None;
+            let mut overflow_warning = None;
+            if model_mb > 0 && local_free_vram_mb > 0 {
+                let usable_local = (local_free_vram_mb * 90 / 100).saturating_sub(kv_and_compute_mb);
+                if model_mb > usable_local {
+                    let deficit_mb = model_mb.saturating_sub(usable_local);
+                    if cfg.n_cpu_moe.is_none() {
+                        if let Some(m) = meta.filter(|m| m.is_moe() && m.block_count > 0) {
+                            let n_layers = (((deficit_mb as f64 / model_mb as f64)
+                                * (m.block_count as f64)
+                                * 1.15)
+                                .ceil() as u32)
+                                .clamp(1, m.block_count);
+                            recommended_n_cpu_moe = Some(n_layers);
+                        } else {
+                            overflow_warning = Some(format!(
+                                "Model ({} MB) + KV ({} MB) exceeds usable local VRAM by ~{} MB; expect system RAM spill or lower ctx_size.",
+                                model_mb, kv_and_compute_mb, deficit_mb
+                            ));
+                        }
+                    }
+                }
+            }
             return PlacementPlan {
                 selected_workers: Vec::new(),
                 tensor_split: None,
+                recommended_n_cpu_moe,
+                overflow_warning,
             };
         }
 
@@ -979,6 +1076,8 @@ impl LlamaCppBackend {
             return PlacementPlan {
                 selected_workers: selected,
                 tensor_split: Some(manual_ts.clone()),
+                recommended_n_cpu_moe: None,
+                overflow_warning: None,
             };
         }
 
@@ -987,6 +1086,8 @@ impl LlamaCppBackend {
             return PlacementPlan {
                 selected_workers: vec![ranked_workers[0].endpoint.clone()],
                 tensor_split: None,
+                recommended_n_cpu_moe: None,
+                overflow_warning: None,
             };
         }
 
@@ -1007,26 +1108,67 @@ impl LlamaCppBackend {
         let queen_usable_for_weights = (local_free_vram_mb * 90 / 100)
             .saturating_sub((kv_and_compute_mb * 55) / 100)
             .saturating_sub(mtp_queen_headroom_mb);
-        let queen_weight_mb = queen_usable_for_weights
-            .min(model_mb.saturating_sub(512))
-            .max(model_mb / 4);
 
-        let mut remaining_mb = model_mb.saturating_sub(queen_weight_mb);
+        // Compute total usable VRAM across all ranked workers to detect cluster-wide overflow
+        let worker_usables: Vec<u64> = ranked_workers
+            .iter()
+            .map(|w| {
+                // If worker didn't report VRAM (e.g. standalone rpc-server on an 8GB laptop), assume ~6600 MB free
+                let w_free = if w.available_vram_mb > 0 {
+                    w.available_vram_mb
+                } else {
+                    6600
+                };
+                // Reserve ~550 MB on each worker for RPC compute graph buffers + KV cache share (prevents 8GB worker OOM)
+                ((w_free * 85) / 100).saturating_sub(300).max(512)
+            })
+            .collect();
+        let total_workers_usable_mb: u64 = worker_usables.iter().copied().sum();
+        let total_cluster_usable_mb = queen_usable_for_weights.saturating_add(total_workers_usable_mb);
+
+        let mut recommended_n_cpu_moe: Option<u32> = None;
+        let mut overflow_warning: Option<String> = None;
+        let mut gpu_model_mb = model_mb;
+
+        if model_mb > total_cluster_usable_mb {
+            let deficit_mb = model_mb.saturating_sub(total_cluster_usable_mb);
+            if cfg.n_cpu_moe.is_none() {
+                if let Some(m) = meta.filter(|m| m.is_moe() && m.block_count > 0) {
+                    let n_layers = (((deficit_mb as f64 / model_mb as f64)
+                        * (m.block_count as f64)
+                        * 1.15)
+                        .ceil() as u32)
+                        .clamp(1, m.block_count);
+                    let offloaded_mb = (model_mb as f64
+                        * (n_layers as f64 / m.block_count as f64)
+                        * 0.85) as u64;
+                    gpu_model_mb = model_mb.saturating_sub(offloaded_mb).max(1024);
+                    recommended_n_cpu_moe = Some(n_layers);
+                    info!(
+                        "Cluster Overflow (MoE): model={} MB > usable={} MB (deficit {} MB) -> auto-setting --n-cpu-moe {} (gpu_model={} MB).",
+                        model_mb, total_cluster_usable_mb, deficit_mb, n_layers, gpu_model_mb
+                    );
+                } else {
+                    overflow_warning = Some(format!(
+                        "Model ({} MB) + KV ({} MB) exceeds usable cluster VRAM by ~{} MB; expect system RAM spill or lower ctx_size.",
+                        model_mb, kv_and_compute_mb, deficit_mb
+                    ));
+                }
+            }
+        }
+
+        let queen_weight_mb = queen_usable_for_weights
+            .min(gpu_model_mb.saturating_sub(512))
+            .max(gpu_model_mb / 4);
+
+        let mut remaining_mb = gpu_model_mb.saturating_sub(queen_weight_mb);
         let mut selected_workers: Vec<String> = Vec::new();
         let mut worker_allocs_mb: Vec<u64> = Vec::new();
 
-        for w in ranked_workers {
+        for (w, w_usable_mb) in ranked_workers.iter().zip(worker_usables.iter().copied()) {
             if remaining_mb == 0 {
                 break;
             }
-            // If worker didn't report VRAM (e.g. standalone rpc-server on an 8GB laptop), assume ~6600 MB free
-            let w_free = if w.available_vram_mb > 0 {
-                w.available_vram_mb
-            } else {
-                6600
-            };
-            // Reserve ~550 MB on each worker for RPC compute graph buffers + KV cache share (prevents 8GB worker OOM)
-            let w_usable_mb = ((w_free * 85) / 100).saturating_sub(300).max(512);
             let alloc_mb = remaining_mb.min(w_usable_mb);
 
             selected_workers.push(w.endpoint.clone());
@@ -1059,25 +1201,31 @@ impl LlamaCppBackend {
             .join(",");
 
         info!(
-            "N-Node Planner: model={} MB, ctx={} -> recruited {}/{} workers {:?} with --tensor-split {}",
+            "N-Node Planner: model={} MB (gpu={} MB), kv={} MB, ctx={} -> recruited {}/{} workers {:?} with --tensor-split {} (n_cpu_moe={:?})",
             model_mb,
+            gpu_model_mb,
+            kv_and_compute_mb,
             cfg.ctx_size,
             selected_workers.len(),
             ranked_workers.len(),
             selected_workers,
-            split_str
+            split_str,
+            recommended_n_cpu_moe
         );
 
         PlacementPlan {
             selected_workers,
             tensor_split: Some(split_str),
+            recommended_n_cpu_moe,
+            overflow_warning,
         }
     }
 
-    /// Wrapper that reads the `.gguf` file size on disk (including shards and draft model) and probes
-    /// local VRAM before calling `plan_cluster_placement_with_vram`.
-    /// Uses `total_vram_mb.max(free_vram_mb)` because Windows WDDM reserves ~885 MiB for the desktop compositor
-    /// while `plan_cluster_placement_with_vram` already applies its own `90%` safety factor.
+    /// Wrapper that reads the `.gguf` file size on disk (including shards and draft model),
+    /// inspects GGUF architecture metadata, and probes local VRAM before calling
+    /// `plan_cluster_placement_with_vram_and_meta`.
+    /// Uses `local_free_vram_mb` when background apps consume > 1200 MB beyond normal
+    /// Windows WDDM desktop reservation; otherwise keeps `total_vram_mb.max(local_free_vram_mb)`.
     pub fn plan_cluster_placement(
         cfg: &ClusterConfig,
         model_path: &str,
@@ -1085,9 +1233,30 @@ impl LlamaCppBackend {
     ) -> PlacementPlan {
         let eff = Self::resolve_speculative_for_model(cfg, model_path);
         let model_mb = Self::estimate_total_model_mb(&eff, model_path);
+        let meta = crate::gguf_meta::read_gguf_meta(model_path);
         let (total_vram_mb, local_free_vram_mb, _) = Self::probe_local_vram_mb(&eff);
-        let effective_queen_vram_mb = total_vram_mb.max(local_free_vram_mb);
-        Self::plan_cluster_placement_with_vram(&eff, model_mb, effective_queen_vram_mb, ranked_workers)
+        let effective_queen_vram_mb = if local_free_vram_mb > 0 {
+            if total_vram_mb == 0 || total_vram_mb.saturating_sub(local_free_vram_mb) > 1200 {
+                info!(
+                    "Queen VRAM probe: {} / {} MB free (background apps using ~{} MB); planning from live free VRAM.",
+                    local_free_vram_mb,
+                    total_vram_mb,
+                    total_vram_mb.saturating_sub(local_free_vram_mb)
+                );
+                local_free_vram_mb
+            } else {
+                total_vram_mb.max(local_free_vram_mb)
+            }
+        } else {
+            total_vram_mb
+        };
+        Self::plan_cluster_placement_with_vram_and_meta(
+            &eff,
+            model_mb,
+            effective_queen_vram_mb,
+            ranked_workers,
+            meta.as_ref(),
+        )
     }
 
     /// Pre-flight check: verify every RPC worker port accepts a TCP connection within 2 seconds.
@@ -1443,5 +1612,104 @@ Available devices:
             .any(|a| a == "--spec-draft-sampling"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_moe_overflow_auto_calculates_n_cpu_moe() {
+        let mut cfg = ClusterConfig::default();
+        cfg.ctx_size = 32768;
+        cfg.n_cpu_moe = None;
+        let workers = vec![DiscoveredWorker {
+            endpoint: "192.168.1.50:50052".to_string(),
+            rtt_ms: 0.4,
+            total_vram_mb: 8150,
+            available_vram_mb: 7200,
+            gpu_name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".to_string()),
+        }];
+        let moe = crate::gguf_meta::GgufMeta {
+            architecture: "qwen3moe".to_string(),
+            block_count: 48,
+            head_count_kv: 4,
+            key_length: 128,
+            value_length: 128,
+            embedding_length: 2048,
+            expert_count: 128,
+            expert_used_count: 8,
+        };
+        // 22 GB MoE on 16 GB Queen + 8 GB Worker -> overflows usable VRAM, should set n_cpu_moe
+        let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
+            &cfg,
+            22500,
+            16304,
+            &workers,
+            Some(&moe),
+        );
+        assert!(plan.recommended_n_cpu_moe.is_some());
+        assert!(plan.overflow_warning.is_none());
+        let n_moe = plan.recommended_n_cpu_moe.unwrap();
+        assert!(n_moe >= 1 && n_moe <= 48);
+        let parts: Vec<u64> = plan
+            .tensor_split
+            .expect("tensor_split")
+            .split(',')
+            .map(|s| s.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(parts.iter().sum::<u64>(), 100);
+    }
+
+    #[test]
+    fn test_dense_overflow_sets_warning() {
+        let mut cfg = ClusterConfig::default();
+        cfg.ctx_size = 32768;
+        let workers = vec![DiscoveredWorker {
+            endpoint: "192.168.1.50:50052".to_string(),
+            rtt_ms: 0.4,
+            total_vram_mb: 8150,
+            available_vram_mb: 7200,
+            gpu_name: Some("NVIDIA GeForce RTX 5050 Laptop GPU".to_string()),
+        }];
+        let dense = crate::gguf_meta::GgufMeta {
+            architecture: "qwen2".to_string(),
+            block_count: 64,
+            head_count_kv: 8,
+            key_length: 128,
+            value_length: 128,
+            embedding_length: 5120,
+            expert_count: 0,
+            expert_used_count: 0,
+        };
+        let plan = LlamaCppBackend::plan_cluster_placement_with_vram_and_meta(
+            &cfg,
+            26000,
+            16304,
+            &workers,
+            Some(&dense),
+        );
+        assert!(plan.recommended_n_cpu_moe.is_none());
+        assert!(plan.overflow_warning.is_some());
+    }
+
+    #[test]
+    fn test_accurate_gguf_kv_sizing_gqa() {
+        let mut cfg = ClusterConfig::default();
+        cfg.ctx_size = 65536;
+        let flat = LlamaCppBackend::estimate_kv_and_compute_mb(&cfg);
+        let gqa = crate::gguf_meta::GgufMeta {
+            architecture: "qwen3moe".to_string(),
+            block_count: 40,
+            head_count_kv: 2,
+            key_length: 128,
+            value_length: 128,
+            embedding_length: 2048,
+            expert_count: 128,
+            expert_used_count: 8,
+        };
+        let accurate = LlamaCppBackend::estimate_kv_and_compute_mb_for_model(&cfg, Some(&gqa));
+        // 40 * 2 * 256 * 2 bytes/tok = 40960 B/tok -> 2560 MB @ 64k + 900 = 3460 MB vs flat 3332 MB
+        assert_eq!(accurate, 3460);
+        // Smaller GQA model (e.g. 24 blocks, 2 kv heads -> 1536 + 900 = 2436 MB) is well below flat
+        let small_gqa = crate::gguf_meta::GgufMeta { block_count: 24, ..gqa };
+        let small_acc = LlamaCppBackend::estimate_kv_and_compute_mb_for_model(&cfg, Some(&small_gqa));
+        assert!(small_acc < flat);
     }
 }
