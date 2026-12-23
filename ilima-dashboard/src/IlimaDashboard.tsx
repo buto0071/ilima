@@ -137,6 +137,7 @@ export default function IlimaDashboard() {
 
   const requests = useMemo(() => telemetry?.requests ?? [], [telemetry]);
   const summary = telemetry?.summary;
+  const live = telemetry?.live;
   const nodes = telemetry?.nodes ?? [];
   const latestReq = requests.length > 0 ? requests[requests.length - 1] : null;
   const reqLabels = requests.map((r) => fmtTime(r.ts_ms));
@@ -144,8 +145,30 @@ export default function IlimaDashboard() {
   const activeSlot = slots.find((s) => s.is_processing) ?? slots[0];
   const slotBusy = Boolean(activeSlot?.is_processing);
   const slotDecoded = activeSlot?.next_token?.[0]?.n_decoded ?? 0;
-  const slotCtxUsed = activeSlot?.n_past ?? activeSlot?.prompt_tokens ?? 0;
+  const slotPromptTokens =
+    activeSlot?.n_prompt_tokens ??
+    activeSlot?.n_past ??
+    activeSlot?.prompt_tokens ??
+    0;
+  const slotCtxUsed = slotPromptTokens + (slotBusy ? slotDecoded : 0);
   const slotCtxMax = activeSlot?.n_ctx ?? 0;
+
+  const displayDecodeTps =
+    (slotBusy || !latestReq) && live?.live_decode_tok_s != null
+      ? live.live_decode_tok_s
+      : latestReq?.decode_tok_s ?? live?.live_decode_tok_s ?? null;
+  const displayPrefillTps =
+    (slotBusy || !latestReq) && live?.live_prompt_tok_s != null
+      ? live.live_prompt_tok_s
+      : latestReq?.prompt_tok_s ?? live?.live_prompt_tok_s ?? null;
+  const totalInTokens = Math.max(
+    summary?.total_prompt_tokens ?? 0,
+    live?.prompt_tokens_total ?? 0
+  );
+  const totalOutTokens = Math.max(
+    summary?.total_completion_tokens ?? 0,
+    live?.predicted_tokens_total ?? 0
+  );
 
   const modelStatusBadge = (() => {
     const ms = status?.model_status;
@@ -273,12 +296,17 @@ export default function IlimaDashboard() {
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Decode Speed</span>
+              <span>
+                Decode Speed{' '}
+                {slotBusy && live?.live_decode_tok_s != null && (
+                  <span className="ml-1 text-[10px] text-emerald-400 uppercase">live</span>
+                )}
+              </span>
               <Zap className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="text-2xl font-bold font-mono mt-1.5 text-slate-100">
-              {latestReq?.decode_tok_s != null
-                ? `${latestReq.decode_tok_s.toFixed(1)}`
+              {displayDecodeTps != null
+                ? `${displayDecodeTps.toFixed(1)}`
                 : '—'}
               <span className="text-xs font-normal text-slate-400 ml-1">tok/s</span>
             </div>
@@ -296,12 +324,17 @@ export default function IlimaDashboard() {
 
           <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>Prompt Prefill</span>
+              <span>
+                Prompt Prefill{' '}
+                {slotBusy && live?.live_prompt_tok_s != null && (
+                  <span className="ml-1 text-[10px] text-sky-400 uppercase">live</span>
+                )}
+              </span>
               <Gauge className="w-4 h-4 text-sky-400" />
             </div>
             <div className="text-2xl font-bold font-mono mt-1.5 text-slate-100">
-              {latestReq?.prompt_tok_s != null
-                ? `${latestReq.prompt_tok_s.toFixed(0)}`
+              {displayPrefillTps != null
+                ? `${displayPrefillTps.toFixed(0)}`
                 : '—'}
               <span className="text-xs font-normal text-slate-400 ml-1">tok/s</span>
             </div>
@@ -319,14 +352,11 @@ export default function IlimaDashboard() {
               <Layers className="w-4 h-4 text-violet-400" />
             </div>
             <div className="text-2xl font-bold font-mono mt-1.5 text-slate-100">
-              {fmtInt(
-                (summary?.total_prompt_tokens ?? 0) +
-                  (summary?.total_completion_tokens ?? 0)
-              )}
+              {fmtInt(totalInTokens + totalOutTokens)}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              {fmtInt(summary?.total_prompt_tokens ?? 0)} in ·{' '}
-              {fmtInt(summary?.total_completion_tokens ?? 0)} out (
+              {fmtInt(totalInTokens)} in ·{' '}
+              {fmtInt(totalOutTokens)} out (
               {summary?.total_requests ?? 0} reqs)
             </div>
           </div>

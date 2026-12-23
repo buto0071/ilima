@@ -56,9 +56,18 @@ export interface TelemetrySummary {
   avg_prompt_tok_s: number | null;
 }
 
+export interface LiveMetrics {
+  is_processing: boolean;
+  live_decode_tok_s: number | null;
+  live_prompt_tok_s: number | null;
+  prompt_tokens_total: number;
+  predicted_tokens_total: number;
+}
+
 export interface TelemetryResponse {
   nodes: NodeTelemetry[];
   requests: TokenMetricRecord[];
+  live?: LiveMetrics;
   summary: TelemetrySummary;
 }
 
@@ -70,6 +79,9 @@ export interface SlotInfo {
     n_decoded?: number;
     n_remain?: number;
   }>;
+  n_prompt_tokens?: number;
+  n_prompt_tokens_processed?: number;
+  n_prompt_tokens_cache?: number;
   prompt_tokens?: number;
   n_past?: number;
 }

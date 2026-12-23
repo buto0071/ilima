@@ -67,9 +67,69 @@ impl ParsedMetrics {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LiveMetrics {
+    pub is_processing: bool,
+    pub live_decode_tok_s: Option<f64>,
+    pub live_prompt_tok_s: Option<f64>,
+    pub prompt_tokens_total: u64,
+    pub predicted_tokens_total: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlamaServerMetrics {
+    pub prompt_tokens_total: u64,
+    pub prompt_seconds_total: f64,
+    pub predicted_tokens_total: u64,
+    pub predicted_seconds_total: f64,
+    pub prompt_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    pub requests_processing: u64,
+}
+
+/// Parses Prometheus text emitted by `llama-server --metrics` (`llamacpp:*` metrics).
+pub fn parse_prometheus_metrics(text: &str) -> LlamaServerMetrics {
+    let mut out = LlamaServerMetrics::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(metric_full) = parts.next() else {
+            continue;
+        };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<f64>() else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let metric = metric_full
+            .split('{')
+            .next()
+            .unwrap_or(metric_full);
+        match metric {
+            "llamacpp:prompt_tokens_total" => out.prompt_tokens_total = val.max(0.0) as u64,
+            "llamacpp:prompt_seconds_total" => out.prompt_seconds_total = val.max(0.0),
+            "llamacpp:tokens_predicted_total" => out.predicted_tokens_total = val.max(0.0) as u64,
+            "llamacpp:tokens_predicted_seconds_total" => out.predicted_seconds_total = val.max(0.0),
+            "llamacpp:prompt_tokens_seconds" if val > 0.0 => out.prompt_tok_s = Some(val),
+            "llamacpp:predicted_tokens_seconds" if val > 0.0 => out.decode_tok_s = Some(val),
+            "llamacpp:requests_processing" => out.requests_processing = val.max(0.0) as u64,
+            _ => {}
+        }
+    }
+    out
+}
+
 struct TelemetryInner {
     node_history: HashMap<String, VecDeque<NodeSample>>,
     requests: VecDeque<TokenMetricRecord>,
+    live: LiveMetrics,
     persist_path: PathBuf,
 }
 
@@ -84,9 +144,27 @@ impl TelemetryStore {
             inner: Mutex::new(TelemetryInner {
                 node_history: HashMap::new(),
                 requests,
+                live: LiveMetrics::default(),
                 persist_path,
             }),
         }
+    }
+
+    pub fn set_live_metrics(&self, live: LiveMetrics) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.live = live;
+        }
+    }
+
+    pub fn has_recent_request_within(&self, window: Duration) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        let Some(last) = inner.requests.back() else {
+            return false;
+        };
+        let now = now_ms();
+        now.saturating_sub(last.ts_ms) <= window.as_millis() as u64
     }
 
     pub fn record_node_sample(&self, sample: NodeSample) {
@@ -187,6 +265,7 @@ impl TelemetryStore {
         json!({
             "nodes": nodes,
             "requests": requests,
+            "live": inner.live,
             "summary": {
                 "total_requests": total_requests,
                 "total_prompt_tokens": total_prompt_tokens,
@@ -677,5 +756,28 @@ mod tests {
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn test_parse_prometheus_metrics() {
+        let sample = "\
+# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 2048
+llamacpp:prompt_seconds_total 4.5
+llamacpp:tokens_predicted_total 512
+llamacpp:tokens_predicted_seconds_total 12.8
+llamacpp:prompt_tokens_seconds 455.1
+llamacpp:predicted_tokens_seconds 40.0
+llamacpp:requests_processing 1
+";
+        let m = parse_prometheus_metrics(sample);
+        assert_eq!(m.prompt_tokens_total, 2048);
+        assert_eq!(m.prompt_seconds_total, 4.5);
+        assert_eq!(m.predicted_tokens_total, 512);
+        assert_eq!(m.predicted_seconds_total, 12.8);
+        assert_eq!(m.prompt_tok_s, Some(455.1));
+        assert_eq!(m.decode_tok_s, Some(40.0));
+        assert_eq!(m.requests_processing, 1);
     }
 }
