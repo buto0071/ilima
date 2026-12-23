@@ -270,6 +270,134 @@ pub async fn start_server(
         }
     });
 
+    // Background Prometheus /metrics poller: captures live in-flight speeds and completed turns
+    // even when requests are sent directly to llama-server's native Chat UI (:8081).
+    let metrics_state = state.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap_or_default();
+        let mut prev_prompt_n: u64 = 0;
+        let mut prev_prompt_s: f64 = 0.0;
+        let mut prev_pred_n: u64 = 0;
+        let mut prev_pred_s: f64 = 0.0;
+        let mut prev_processing: u64 = 0;
+        let mut turn_started_at: Option<std::time::Instant> = None;
+
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let status = metrics_state.model_status.lock().unwrap().clone();
+            if status != ModelStatus::Active {
+                metrics_state.telemetry.set_live_metrics(telemetry::LiveMetrics::default());
+                prev_processing = 0;
+                turn_started_at = None;
+                continue;
+            }
+            let port = metrics_state.cluster.lock().unwrap().server_port;
+            let url = format!("http://127.0.0.1:{}/metrics", port);
+            let Ok(resp) = client.get(&url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(text) = resp.text().await else {
+                continue;
+            };
+            let m = telemetry::parse_prometheus_metrics(&text);
+
+            // Reset baseline if llama-server restarted or switched models
+            if m.prompt_tokens_total < prev_prompt_n || m.predicted_tokens_total < prev_pred_n {
+                prev_prompt_n = 0;
+                prev_prompt_s = 0.0;
+                prev_pred_n = 0;
+                prev_pred_s = 0.0;
+                prev_processing = 0;
+                turn_started_at = None;
+            }
+
+            if m.requests_processing > 0 && prev_processing == 0 {
+                turn_started_at = Some(std::time::Instant::now());
+            }
+
+            let d_prompt_n = m.prompt_tokens_total.saturating_sub(prev_prompt_n);
+            let d_prompt_s = (m.prompt_seconds_total - prev_prompt_s).max(0.0);
+            let d_pred_n = m.predicted_tokens_total.saturating_sub(prev_pred_n);
+            let d_pred_s = (m.predicted_seconds_total - prev_pred_s).max(0.0);
+
+            let live_prompt_tok_s = if d_prompt_n > 0 && d_prompt_s > 0.0 {
+                Some(d_prompt_n as f64 / d_prompt_s)
+            } else {
+                m.prompt_tok_s
+            };
+            let live_decode_tok_s = if d_pred_n > 0 && d_pred_s > 0.0 {
+                Some(d_pred_n as f64 / d_pred_s)
+            } else {
+                m.decode_tok_s
+            };
+
+            metrics_state.telemetry.set_live_metrics(telemetry::LiveMetrics {
+                is_processing: m.requests_processing > 0,
+                live_decode_tok_s,
+                live_prompt_tok_s,
+                prompt_tokens_total: m.prompt_tokens_total,
+                predicted_tokens_total: m.predicted_tokens_total,
+            });
+
+            let turn_finished = (prev_processing > 0 && m.requests_processing == 0)
+                || (m.requests_processing == 0 && (d_prompt_n > 0 || d_pred_n > 0));
+
+            if turn_finished {
+                if (d_prompt_n > 0 || d_pred_n > 0)
+                    && !metrics_state
+                        .telemetry
+                        .has_recent_request_within(std::time::Duration::from_secs(4))
+                {
+                    let (model_name, drafter, tensor_split) = {
+                        let current = metrics_state.current_config.lock().unwrap();
+                        match current.as_ref() {
+                            Some(c) => (
+                                std::path::Path::new(&c.model_path)
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string(),
+                                c.spec_type.clone(),
+                                c.tensor_split.clone(),
+                            ),
+                            None => ("unknown".to_string(), None, None),
+                        }
+                    };
+                    let elapsed = turn_started_at
+                        .take()
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or_else(|| d_prompt_s + d_pred_s);
+                    metrics_state.telemetry.record_token_metric(TokenMetricRecord {
+                        ts_ms: telemetry::now_ms(),
+                        model: model_name,
+                        drafter,
+                        tensor_split,
+                        prompt_tokens: d_prompt_n,
+                        completion_tokens: d_pred_n,
+                        prompt_tok_s: live_prompt_tok_s,
+                        decode_tok_s: live_decode_tok_s,
+                        draft_acceptance_pct: None,
+                        elapsed_secs: elapsed,
+                        streamed: true,
+                    });
+                }
+                prev_prompt_n = m.prompt_tokens_total;
+                prev_prompt_s = m.prompt_seconds_total;
+                prev_pred_n = m.predicted_tokens_total;
+                prev_pred_s = m.predicted_seconds_total;
+                turn_started_at = None;
+            }
+
+            prev_processing = m.requests_processing;
+        }
+    });
+
     // Create models directory if it doesn't exist
     let _ = std::fs::create_dir_all("models");
 

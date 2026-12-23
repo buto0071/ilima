@@ -358,6 +358,9 @@ impl LlamaCppBackend {
             args.push("--reasoning-budget".to_string());
             args.push(rb.to_string());
         }
+        if !cfg.extra_server_args.iter().any(|a| a == "--metrics") {
+            args.push("--metrics".to_string());
+        }
         args.extend(cfg.extra_server_args.iter().cloned());
         args
     }
