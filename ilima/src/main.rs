@@ -174,6 +174,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 used_vram_mb: snap.used_vram_mb,
                 shared_vram_mb: snap.shared_vram_mb,
                 gpu_util_pct: snap.gpu_util_pct,
+                net_rx_mbps: snap.net_rx_mbps,
+                net_tx_mbps: snap.net_tx_mbps,
             };
             let msg = message::Message::NodeHeartbeat {
                 rpc_port: hb_config.rpc_port,
@@ -331,7 +333,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             capabilities.hostname.clone()
                                         };
-                                        telemetry_store.record_node_sample(telemetry::NodeSample {
+                                        let probe_ip = capabilities
+                                            .lan_ips
+                                            .iter()
+                                            .find(|ip| backend::llama_cpp::LlamaCppBackend::is_physical_lan_ipv4(ip))
+                                            .or_else(|| capabilities.lan_ips.first())
+                                            .cloned();
+                                        let probe_port = capabilities.rpc_port;
+                                        let sample_base = telemetry::NodeSample {
                                             ts_ms: telemetry::now_ms(),
                                             node_id: origin_peer.to_string(),
                                             hostname: host_label,
@@ -349,6 +358,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             total_vram_mb: capabilities.total_vram_mb,
                                             shared_vram_mb: capabilities.shared_vram_mb,
                                             gpu_util_pct: capabilities.gpu_util_pct,
+                                            net_rx_mbps: capabilities.net_rx_mbps,
+                                            net_tx_mbps: capabilities.net_tx_mbps,
+                                            rtt_ms: None,
+                                        };
+                                        let store_bg = telemetry_store.clone();
+                                        tokio::spawn(async move {
+                                            let mut sample = sample_base;
+                                            if let Some(ip) = probe_ip {
+                                                let endpoint = format!("{}:{}", ip, probe_port);
+                                                let start = std::time::Instant::now();
+                                                if let Ok(Ok(_)) = tokio::time::timeout(
+                                                    Duration::from_millis(500),
+                                                    tokio::net::TcpStream::connect(&endpoint),
+                                                )
+                                                .await
+                                                {
+                                                    sample.rtt_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                                                }
+                                            }
+                                            store_bg.record_node_sample(sample);
                                         });
                                     }
                                     scheduler.lock().unwrap().update_peer_capabilities(&origin_peer, capabilities);

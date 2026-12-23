@@ -25,6 +25,9 @@ export interface NodeSample {
   total_vram_mb: number;
   shared_vram_mb: number;
   gpu_util_pct: number | null;
+  net_rx_mbps?: number;
+  net_tx_mbps?: number;
+  rtt_ms?: number | null;
 }
 
 export interface NodeTelemetry {
@@ -45,6 +48,9 @@ export interface TokenMetricRecord {
   draft_acceptance_pct: number | null;
   elapsed_secs: number;
   streamed: boolean;
+  net_tx_mbps?: number | null;
+  net_rx_mbps?: number | null;
+  rpc_rtt_ms?: number | null;
 }
 
 export interface TelemetrySummary {
