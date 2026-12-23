@@ -202,13 +202,16 @@ impl TelemetryStore {
     }
 
     /// Returns `(coordinator_total_vram_mb, coordinator_shared_spill_mb, first_worker_free_vram_mb)`
-    /// from the latest node samples.
+    /// from the latest node samples, selecting the freshest active Worker sample (within 30s)
+    /// so stale disconnected peer IDs never skew split recommendations.
     pub fn latest_cluster_vram_snapshot(&self) -> (u64, u64, Option<u64>) {
         let Ok(inner) = self.inner.lock() else {
             return (0, 0, None);
         };
+        let now = now_ms();
         let mut coord_total_mb = 0u64;
         let mut coord_spill_mb = 0u64;
+        let mut best_worker_ts = 0u64;
         let mut worker_free_mb: Option<u64> = None;
         for samples in inner.node_history.values() {
             let Some(latest) = samples.back() else {
@@ -217,7 +220,11 @@ impl TelemetryStore {
             if latest.role == "Coordinator" {
                 coord_total_mb = latest.total_vram_mb;
                 coord_spill_mb = latest.shared_vram_mb;
-            } else if worker_free_mb.is_none() && latest.total_vram_mb > 0 {
+            } else if latest.total_vram_mb > 0
+                && now.saturating_sub(latest.ts_ms) <= 30_000
+                && latest.ts_ms >= best_worker_ts
+            {
+                best_worker_ts = latest.ts_ms;
                 worker_free_mb = Some(latest.total_vram_mb.saturating_sub(latest.used_vram_mb));
             }
         }
@@ -944,6 +951,75 @@ llamacpp:requests_processing 1
             store.latest_network_snapshot(),
             (Some(240.0), Some(120.0), Some(0.62))
         );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn test_latest_cluster_vram_snapshot_prefers_freshest_active_worker() {
+        let path = temp_jsonl("vramsnap");
+        let store = TelemetryStore::new(path.clone());
+        let now = now_ms();
+
+        store.record_node_sample(NodeSample {
+            ts_ms: now,
+            node_id: "coordinator".to_string(),
+            hostname: "coord".to_string(),
+            role: "Coordinator".to_string(),
+            gpu_name: None,
+            cpu_usage_pct: 5.0,
+            cpu_cores: 16,
+            used_ram_mb: 16000,
+            total_ram_mb: 49000,
+            used_vram_mb: 15181,
+            total_vram_mb: 16304,
+            shared_vram_mb: 247,
+            gpu_util_pct: None,
+            net_rx_mbps: 0.0,
+            net_tx_mbps: 0.0,
+            rtt_ms: None,
+        });
+        // Stale disconnected peer ID (60s old, looks mostly free)
+        store.record_node_sample(NodeSample {
+            ts_ms: now.saturating_sub(60_000),
+            node_id: "worker-stale".to_string(),
+            hostname: "worker".to_string(),
+            role: "Worker".to_string(),
+            gpu_name: None,
+            cpu_usage_pct: 2.0,
+            cpu_cores: 16,
+            used_ram_mb: 7466,
+            total_ram_mb: 15982,
+            used_vram_mb: 125,
+            total_vram_mb: 8151,
+            shared_vram_mb: 0,
+            gpu_util_pct: Some(0.0),
+            net_rx_mbps: 0.0,
+            net_tx_mbps: 0.0,
+            rtt_ms: Some(25.0),
+        });
+        // Fresh active peer ID (only 284 MB free)
+        store.record_node_sample(NodeSample {
+            ts_ms: now,
+            node_id: "worker-fresh".to_string(),
+            hostname: "worker".to_string(),
+            role: "Worker".to_string(),
+            gpu_name: None,
+            cpu_usage_pct: 7.0,
+            cpu_cores: 16,
+            used_ram_mb: 8559,
+            total_ram_mb: 15982,
+            used_vram_mb: 7867,
+            total_vram_mb: 8151,
+            shared_vram_mb: 0,
+            gpu_util_pct: Some(100.0),
+            net_rx_mbps: 30.0,
+            net_tx_mbps: 16.0,
+            rtt_ms: Some(1.3),
+        });
+
+        assert_eq!(store.latest_cluster_vram_snapshot(), (16304, 247, Some(284)));
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
